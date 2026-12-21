@@ -1,0 +1,135 @@
+name: Build Zdgate installer
+
+on:
+  push:
+    tags:
+      - "v*"          # e.g. git tag v1.0.0 && git push origin v1.0.0
+  workflow_dispatch:   # manual run from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download Xray core
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir core
+          gh release download --repo XTLS/Xray-core --pattern "Xray-windows-64.zip" --dir core
+          cd core
+          7z x Xray-windows-64.zip -y
+          rm Xray-windows-64.zip
+          ls
+
+      - name: Download sing-box core (TUIC / AnyTLS / Hysteria 1)
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p sbwork
+          gh release download --repo SagerNet/sing-box --pattern "sing-box-*-windows-amd64.zip" --dir sbwork
+          7z x sbwork/sing-box-*-windows-amd64.zip -y -osbwork
+          cp "$(find sbwork -name sing-box.exe -not -path "*legacy*" | head -n 1)" core/sing-box.exe
+          core/sing-box.exe version
+
+      - name: Config check with the real Xray (every link shape)
+        continue-on-error: true
+        shell: bash
+        run: python ci_configs.py
+
+      - name: Integration test with the real Xray core
+        id: integ
+        continue-on-error: true
+        shell: bash
+        run: python ci_integration.py
+
+      - name: sing-box protocols test (informational)
+        id: sbtest
+        continue-on-error: true
+        shell: bash
+        run: |
+          export ZGATE_SINGBOX="$PWD/core/sing-box.exe"
+          python ci_singbox.py
+
+      - name: Download tun2socks and wintun (TUN mode)
+        shell: bash
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p tunwork
+          gh release download --repo xjasonlyu/tun2socks --pattern "tun2socks-windows-amd64.zip" --dir tunwork
+          7z x tunwork/tun2socks-windows-amd64.zip -y -otunwork
+          cp tunwork/tun2socks-windows-amd64.exe core/tun2socks.exe
+          curl -sSL -o tunwork/wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          7z x tunwork/wintun.zip -y -otunwork
+          cp tunwork/wintun/bin/amd64/wintun.dll core/wintun.dll
+          ls core
+
+      - name: Smoke test the Qt window (headless)
+        id: smoke
+        continue-on-error: true
+        shell: bash
+        run: python smoke_test.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: ui-screenshots
+          path: shots/
+          retention-days: 3
+
+      - name: Build Zdgate.exe
+        shell: bash
+        run: |
+          ENTRY=zgate.py
+          if [[ "${{ steps.smoke.outcome }}" != "success" ]]; then
+            echo "::warning::Qt smoke test failed - building the classic (Tk) interface instead"
+            ENTRY=zvpn.py
+          fi
+          pyinstaller --noconsole --onefile --name Zdgate --icon zvpn.ico --add-data "zvpn.ico;." --collect-binaries pyzbar --hidden-import pystray._win32 --hidden-import zvpn --hidden-import connreport $ENTRY
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $v = "0.0.0-dev"
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
+          Write-Host "version: $v"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$v" "installer.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: Zdgate-Setup
+          retention-days: 3
+          path: Output/Zdgate-Setup.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Output/Zdgate-Setup.exe
+          generate_release_notes: true
+          # a failed connection test marks the release as a pre-release so nobody installs it by accident
+          prerelease: ${{ steps.integ.outcome != 'success' }}

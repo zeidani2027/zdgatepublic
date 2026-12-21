@@ -1,0 +1,5 @@
+psutil>=5.9
+pillow>=10.0
+pyzbar>=0.1.9
+pystray>=0.19.5
+PySide6-Essentials>=6.6
