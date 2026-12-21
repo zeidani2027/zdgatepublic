@@ -1616,8 +1616,7 @@ class LiveReportDialog(ReportDialog):
     def __init__(self, parent, title, summary, cancel):
         super().__init__(parent, title, summary, "")
         self._init = False
-        self.cancel = cancel
-        self.finished.connect(lambda _r: cancel.set())
+        self.cancel = cancel                               # closing the window does NOT stop the checks: they go on
 
     def copy(self):
         if self._init:                                     # do not wipe the clipboard with an empty report
@@ -3052,7 +3051,10 @@ class MainWindow(QWidget):
     def conn_report(self, links):
         """Step by step connection report of the given servers, shown live and copied at the end."""
         if self._rep_running:
-            self.b.say("t_rep_busy")
+            if self._live is not None:                     # a report is still running: show it again
+                self._live.show()
+                self._live.raise_()
+                self._live.activateWindow()
             return
         import threading
         import connreport
@@ -3078,6 +3080,8 @@ class MainWindow(QWidget):
         self._rep_running = False
         if self._live is not None:
             self._live.finish()
+            self._live.show()                              # it may have been closed meanwhile: bring it back
+            self._live.raise_()
 
     def group_action(self, key, g):
         b = self.b

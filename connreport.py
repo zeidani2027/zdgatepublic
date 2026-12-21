@@ -116,7 +116,7 @@ def _der_names(der):
     return out
 
 
-def probe_detail(ip, port, sni, tls, timeout):
+def probe_detail(ip, port, sni, tls, timeout, alpn=None):
     """TCP connect (and TLS handshake) to one address with timings and the exact error."""
     res = {"ip": ip, "stage": "tcp"}
     t = time.time()
@@ -134,6 +134,11 @@ def probe_detail(ip, port, sni, tls, timeout):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
+        if alpn:
+            try:
+                ctx.set_alpn_protocols(list(alpn))                      # offer what the config offers
+            except (NotImplementedError, ssl.SSLError):
+                pass
         s.settimeout(timeout)
         t = time.time()
         try:
@@ -170,8 +175,8 @@ def step_system(r, b, app_version):
         r.info("administrator: %s" % tun.is_admin())
     except Exception:                                                   # noqa: BLE001
         pass
-    r.info("local time %s | UTC offset %+.1f h" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                                   -time.timezone / 3600.0 if not time.daylight else -time.altzone / 3600.0))
+    r.info("local time %s | UTC offset %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                              time.strftime("%z") or "?"))
     xray = engine.find_xray()
     if not xray:
         r.bad("Xray core NOT FOUND - every proxy test fails without it")
@@ -259,11 +264,8 @@ def step_network(r, cancel):
         else:
             r.ok("system DNS: %s -> %s" % (name, ", ".join(ips[:3])))
             facts.setdefault("dns_ok", True)
-    doh = dnsfast.doh_resolve("example.com", timeout=4)
-    if doh:
-        r.ok("DNS-over-HTTPS works (example.com -> %s)" % doh[0])
-    else:
-        r.warn("DNS-over-HTTPS does not answer: the poison-resistant fallback is not available")
+    if not cancel.is_set():
+        _dns_channels(r, "example.com", facts)
     try:
         import http.client
         ctx = ssl.create_default_context()
@@ -319,36 +321,56 @@ def _describe(r, b, link, info):
     ms = b.pings.get(link)
     r.info("last result in the list: %s%s%s" % (("%d ms" % ms) if ms is not None and ms >= 0 else "dead", " | reason: %s" % prev if prev else "",
                                                " | core says: %s" % scrub(b.why_detail.get(link, ""))[:160] if b.why_detail.get(link) else ""))
-    return net, sec, tl.get("serverName")
+    return net, sec, tl.get("serverName"), tl.get("alpn") or None
 
 
-def _dns(r, host):
+def _dns_channels(r, host, facts=None):
+    """Every way of getting an answer that does not depend on the system DNS, one line each."""
+    res = dnsfast.probe_methods(host, timeout=4)
+    good = [x for x in res if x[1]]
+    for name, ips, ms, err in res:
+        (r.ok if ips else r.info)("DNS channel %-46s %s" % (name, ("%s (%d ms)" % (", ".join(ips[:2]), ms)) if ips else "- " + err))
+    if facts is not None:
+        facts["dns_channels"] = len(good)
+    if not good:
+        r.bad("no DNS channel works for %s: DoH, plain DNS and the VPN are all blocked or offline" % host)
+    elif not any(x[0].startswith(("doh", "vpn")) for x in good):
+        r.warn("only plain DNS (TCP/UDP) works: secure DNS-over-HTTPS is blocked here")
+    else:
+        r.ok("%d of %d DNS channels work" % (len(good), len(res)))
+    return good
+
+
+def _dns(r, host, b=None):
     if _is_ip(host):
         r.info("DNS: the address is an IP, no lookup needed")
         return [host]
     sysips = dnsfast.system_resolve(host)
-    doh = dnsfast.doh_resolve(host, timeout=3)
     final = dnsfast.resolve(host, use_cache=False)
-    r.info("DNS system: %s | DoH: %s | used: %s" % (", ".join(sysips) or "none", ", ".join(doh) or "none",
-                                                   ", ".join(final) or "none"))
+    r.info("DNS system: %s | used: %s" % (", ".join(sysips) or "none", ", ".join(final) or "none"))
+    injected = bool(sysips) and any(dnsfast.bogus(i) for i in sysips)
+    if not sysips or injected:
+        r.warn("DNS: the system DNS %s for this name (%s)" % (
+            "gives a private/reserved address" if injected else "cannot resolve it",
+            "injected by the network" if injected else "blocked or filtered by the DNS server"))
+        _dns_channels(r, host)
+        if final and b is not None and not b.cfg.get("fast_dns", True):
+            r.bad("'Fast secure DNS' is OFF: the core uses the system DNS for this name and fails; turn it ON "
+                  "(Settings) - Zdgate then connects to %s" % final[0])
     if not final:
-        r.bad("DNS: the host name cannot be resolved by the system or by DoH")
-    elif not sysips:
-        r.warn("DNS: system DNS fails but DoH works (system DNS is blocked/poisoned; Zdgate uses DoH)")
-    elif any(dnsfast.bogus(i) for i in sysips):
-        r.warn("DNS: system DNS returns a private/reserved address (injected); Zdgate replaces it with the DoH answer")
-    elif doh and not set(doh) & set(sysips):
-        r.warn("DNS: system and DoH answers differ (CDN / geo DNS, or one of them is poisoned)")
+        r.bad("DNS: the host name cannot be resolved by the system or by any other channel")
+    elif not sysips or injected:
+        r.ok("DNS: resolved by a channel that does not depend on the system DNS")
     else:
         r.ok("DNS resolves")
     return final
 
 
-def _direct(r, ips, port, sni, tls, host):
+def _direct(r, ips, port, sni, tls, host, alpn=None):
     """TCP (and TLS) to every address, up to 3.  Returns the list of probe results."""
     out = []
     for ip in ips[:3]:
-        d = probe_detail(ip, port, sni or (None if _is_ip(host) else host), tls, 4)
+        d = probe_detail(ip, port, sni or (None if _is_ip(host) else host), tls, 4, alpn)
         out.append(d)
         if d["ok"]:
             extra = ""
@@ -360,12 +382,40 @@ def _direct(r, ips, port, sni, tls, host):
         elif d["stage"] == "tcp":
             r.bad("direct %s:%s TCP -> %s | %s" % (ip, port, d["reason"], d["err"]))
         else:
-            r.bad("direct %s:%s TCP ok (%d ms) but the TLS handshake fails | %s" % (ip, port, d["tcp_ms"], d["err"]))
+            hint = ""
+            if "WRONG_VERSION" in d["err"]:
+                hint = " (the port answers this probe with something that is not TLS: a relay / forwarder, an ISP proxy, " \
+                       "or a server that only talks to browser-like TLS)"
+            r.warn("direct %s:%s TCP ok (%d ms), this probe's TLS handshake fails | %s%s | Python's TLS looks different "
+                   "from the core's: trust the core test below" % (ip, port, d["tcp_ms"], d["err"], hint))
     return out
 
 
+_LOG_KEYS = ("error", "fail", "reject", "refus", "timeout", "deadline", "tls", "reset", "eof", "no such host", "reality",
+             "dial", "certificate", "handshake", "unreachable", "closed", "invalid", "denied", "x509")
+_LOG_SKIP = ("[Debug] app/proxyman", "accepted", "feature", "started", "reading config", "infra/conf")
+
+
+def _core_log(r, lines):
+    """The lines of the core's own log that say what went wrong (secrets removed, duplicates dropped)."""
+    seen, shown = set(), 0
+    for ln in lines:
+        low = ln.lower()
+        if any(k in low for k in _LOG_KEYS) and not any(k.lower() in low for k in _LOG_SKIP):
+            txt = scrub(re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(\.\d+)? ", "", ln))[:230]
+            if txt in seen:
+                continue
+            seen.add(txt)
+            r.line("      core said: " + txt)
+            shown += 1
+            if shown >= 12:
+                break
+    if not shown:
+        r.line("      (the core's log had no error line)")
+
+
 def _core(r, b, link):
-    """One real test through the Xray core with a generous timeout.  Returns (ms|None, why)."""
+    """One real test through the Xray core with a generous timeout and the core's own log.  Returns (ms|None, why)."""
     try:
         obs = b._prep_outbounds([link])
     except Exception as e:                                              # noqa: BLE001
@@ -376,29 +426,21 @@ def _core(r, b, link):
         why = b.why.get(link, "nocore")
         r.warn("core test skipped (%s)%s" % (why, ": sing-box.exe is missing" if why == "nocore" else ""))
         return None, why
-    res = {}
-
-    def cb(_i, ms):
-        res["ms"] = ms
-
-    def why_cb(_i, w):
-        res["why"] = w
     t = time.time()
     try:
-        engine.ping_many([ob], cb, timeout=8, chunk=1, cores=1, workers=1, why_cb=why_cb)
+        ms, why, lines = engine.ping_debug(ob, 8)
     except engine.CoreError as e:
-        r.bad("core test: the core could not run: %s" % scrub(e)[:200])
+        r.bad("core test: the core could not run: %s" % scrub(e)[:240])
         return None, "core"
-    ms, why = res.get("ms"), (res.get("why") or "").partition("|")
     if ms is not None and ms >= 0:
         slow = " (SLOW: the normal list test gives up after 4 s, so it can show this server as dead)" if ms > 3500 else ""
         (r.warn if slow else r.ok)("core test through the real core: %d ms%s" % (ms, slow))
         return ms, "ok"
-    key = why[0] or "other"
     meaning = {"timeout": "no answer within 8 s (blocked or dead)", "reset": "the core was cut off by the server or the network",
-               "http": "the proxy connection was refused", "core": "the core rejected the config", "other": "failed"}.get(key, key)
-    r.bad("core test FAILED in %.1f s: %s%s" % (time.time() - t, meaning, " | " + scrub(why[2])[:200] if why[2] else ""))
-    return None, key
+               "http": "the proxy connection was refused", "other": "failed"}.get(why, why)
+    r.bad("core test FAILED in %.1f s: %s" % (time.time() - t, meaning))
+    _core_log(r, lines)
+    return None, why
 
 
 def _variants(r, b, link, ob):
@@ -491,14 +533,14 @@ def step_servers(r, b, links, cancel):
         info = b.get_info(link)
         r.sub("3.%d  %s" % (n, scrub(info["name"])[:70]))
         try:
-            net, sec, sni = _describe(r, b, link, info)
+            net, sec, sni, alpn = _describe(r, b, link, info)
             udp = info["proto"] in backend.UDP_PROTOS
             if udp:
                 r.info("%s runs over UDP/QUIC: a direct TCP/TLS check is not possible, the core test decides" % info["proto"])
                 ips, probes = [info["host"]], []
             else:
-                ips = _dns(r, info["host"])
-                probes = _direct(r, ips, info["port"], sni, sec == "tls", info["host"]) if ips else []
+                ips = _dns(r, info["host"], b)
+                probes = _direct(r, ips, info["port"], sni, sec == "tls", info["host"], alpn) if ips else []
             ms, why = _core(r, b, link)
             variant = None
             can_try = (udp or any(p["ok"] for p in probes)) and ms is None and why not in ("nocore", "prep", "core")

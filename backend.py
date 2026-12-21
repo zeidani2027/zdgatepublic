@@ -18,6 +18,7 @@ import uuid
 import psutil
 
 import compat
+import dnsfast
 import sbcore
 import tun as tunmod
 import sharing
@@ -955,6 +956,7 @@ class Backend:
 
     def _set_state(self, s):
         self.state = s
+        dnsfast.PROXY_PORT = self.ports()[0] if s == "on" else None      # names can then be resolved through the VPN
         if s == "on":
             self.refresh_exit_ip()
         elif s == "off":

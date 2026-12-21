@@ -328,6 +328,45 @@ def http_ping_why(port, timeout=6):
         return None, "other"
 
 
+def ping_debug(ob, timeout=8):
+    """One server through a core of its own with the core's debug log on: (ms | None, reason, log lines).
+    The log says what really failed (handshake, certificate, timeout, refused, DNS ...)."""
+    xray = find_xray()
+    if not xray:
+        raise CoreError("Xray core not found")
+    port = free_ports(1)[0]
+    cfg = build_test_config([ob], [port])
+    cfg["log"] = {"loglevel": "debug"}
+    proc, path = _spawn(xray, cfg, "dbg")
+    lines = []
+
+    def reader():
+        try:
+            for raw in proc.stdout:
+                t = raw.decode("utf-8", "replace").rstrip()
+                if t:
+                    lines.append(t)
+        except Exception:                                               # noqa: BLE001
+            pass
+    threading.Thread(target=reader, daemon=True).start()
+    try:
+        if not _wait_port(port, proc):
+            raise CoreError("the core did not start: " + " | ".join(lines[-4:])[:300])
+        ms, why = http_ping_why(port, timeout)
+        time.sleep(0.4)                                                 # let the core finish writing its log
+        return ms, why, list(lines)
+    finally:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            os.remove(path)                                             # the file holds credentials
+        except OSError:
+            pass
+
+
 def http_ping(port, timeout=6):
     """Latency in ms of one request through a local HTTP proxy, or None."""
     return http_ping_why(port, timeout)[0]

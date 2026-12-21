@@ -30,10 +30,17 @@ assert dlg.edit.toPlainText().strip() == dlg.text.strip()
 assert QApplication.clipboard().text() == dlg.text, "whole report copied at the end"
 assert UID not in dlg.text
 dlg.close(); app.processEvents()
-assert win._rep_cancel.is_set(), "closing the window stops the checks"
+assert not win._rep_cancel.is_set(), "closing the window does not stop the checks"
 # the pill exists in the group header
 from zgate import ServerDelegate
 from PySide6.QtCore import QRect
 keys = [k for k, _t, _r in ServerDelegate(win).pills(QRect(0, 0, 900, 36), b.find_group("s1"))]
 assert "report" in keys, keys
+win.conn_report(links)
+d2 = win._live; d2.close(); app.processEvents()                  # closed at once: the report goes on
+t = time.time()
+while win._rep_running and time.time() - t < 120:
+    app.processEvents(); time.sleep(0.05)
+app.processEvents()
+assert "END OF REPORT" in d2.text and d2.isVisible(), "finished although closed, and shown again"
 print("connreport ui ok")
