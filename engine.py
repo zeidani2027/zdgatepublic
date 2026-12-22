@@ -353,7 +353,13 @@ def ping_debug(ob, timeout=8):
         if not _wait_port(port, proc):
             raise CoreError("the core did not start: " + " | ".join(lines[-4:])[:300])
         ms, why = http_ping_why(port, timeout)
-        time.sleep(0.4)                                                 # let the core finish writing its log
+        if ms is None:                                                  # the core logs the reason after the dial gives up
+            end = time.time() + 4.0
+            while time.time() < end and not any(k in " ".join(lines[-30:]).lower()
+                                                for k in ("failed to", "refused", "reset", "deadline", "handshake",
+                                                          "no such host", "reality", "certificate")):
+                time.sleep(0.25)
+        time.sleep(0.3)
         return ms, why, list(lines)
     finally:
         try:

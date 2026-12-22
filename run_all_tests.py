@@ -3,7 +3,7 @@ import os, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ORDER = ["i18n.py", "smoke_test.py", "tun_test.py", "dhcp_test.py", "leftover_test.py", "dns_test.py", "probe_test.py", "share_flow_test.py",
-         "wfd_test.py", "own_test.py", "hotspot_fail_test.py", "share_test.py", "scroll_test.py", "connreport_test.py", "connreport_ui_test.py", "route_guard_test.py", "dns_fallback_test.py", "ping_debug_test.py"]
+         "wfd_test.py", "own_test.py", "hotspot_fail_test.py", "share_test.py", "scroll_test.py", "connreport_test.py", "connreport_ui_test.py", "route_guard_test.py", "dns_fallback_test.py", "ping_debug_test.py", "record_test.py"]
 failed = []
 for name in ORDER:
     t0 = time.time()

@@ -34,7 +34,6 @@ DOH_ENDPOINTS = (
     ("8.8.4.4", "dns.google", "dns.google"),
     ("9.9.9.9", "dns.quad9.net", "dns.quad9.net"),
     ("94.140.14.14", "dns.adguard-dns.com", "dns.adguard-dns.com"),
-    ("1.1.1.1", "www.cloudflare.com", "cloudflare-dns.com"),     # another name in the handshake, same server
 )
 UDP_SERVERS = ("8.8.8.8", "1.1.1.1", "9.9.9.9", "208.67.222.222")
 TCP_SERVERS = ("8.8.8.8", "1.1.1.1", "9.9.9.9", "208.67.222.222")
@@ -172,10 +171,21 @@ def _via_vpn(host, timeout, dns_ip="1.1.1.1"):
 
 def _doh(ip, sni, hostname, host, timeout):
     """DoH (binary form) to `ip`: the TLS handshake carries `sni`, the request is for `hostname`."""
+    try:
+        return _doh_once(ip, sni, hostname, host, timeout, True)
+    except ssl.SSLCertVerificationError:
+        # Windows loads root certificates on demand, so one may be missing on this PC.  Plain DNS is just as
+        # unauthenticated: take the answer anyway (injected addresses are filtered out below).
+        return _doh_once(ip, sni, hostname, host, timeout, False)
+
+
+def _doh_once(ip, sni, hostname, host, timeout, verify):
     qid, q = _wire_query(host)
     path = "/dns-query?dns=" + base64.urlsafe_b64encode(q).rstrip(b"=").decode()
     ctx = ssl.create_default_context()
-    ctx.check_hostname = sni == hostname                      # a different handshake name: only the chain is checked
+    ctx.check_hostname = verify and sni == hostname
+    if not verify:
+        ctx.verify_mode = ssl.CERT_NONE
     raw = socket.create_connection((ip, DOH_PORT), timeout=timeout)
     try:
         conn = http.client.HTTPConnection(ip, DOH_PORT, timeout=timeout)

@@ -739,12 +739,14 @@ class Backend:
                     except OSError:
                         pass
 
-            ping_many([obs[i] for i in idx], cb, why_cb=why_cb)
+            ping_many([obs[i] for i in idx], cb, why_cb=why_cb, chunk=70, cores=3, workers=30)
         except CoreError as e:
             self.say("t_error", err=str(e))
         g = self.find_group(gid) if gid else None
+        oks = sorted(self.pings[l] for l in valid if self.pings.get(l, -1) >= 0)
+        slow = len(oks) >= 3 and oks[len(oks) // 2] > 1500              # the servers that did answer are slow: a lossy line
         try:
-            self.heal_dead(valid)
+            self.heal_dead(valid, slow=slow)
         except Exception as e:                                  # noqa: BLE001
             self.full_log.append("heal error: %r" % (e,))
         if any(self.why.get(l) == "nocore" for l in valid) and not getattr(self, "_warned_sb", False):
@@ -764,7 +766,7 @@ class Backend:
         self.say("t_test_done", alive=alive, total=len(valid))
         self.notify("list")
 
-    def heal_dead(self, links, limit=250):
+    def heal_dead(self, links, limit=250, slow=False):
         """Find out why servers do not answer and fix what can be fixed, then test them again.
 
         1. calm retest (few probes at a time - mass tests make servers refuse or drop connections)
@@ -790,7 +792,8 @@ class Backend:
                 self.why[dead[idx[i]]] = w
         if idx:
             try:
-                ping_many([obs[i] for i in idx], cb, timeout=7, chunk=20, cores=2, workers=6, why_cb=why_cb)
+                ping_many([obs[i] for i in idx], cb, timeout=10 if slow else 7, chunk=20, cores=2,
+                          workers=4 if slow else 6, why_cb=why_cb)
             except CoreError:
                 pass
         dead = [l for l in dead if self.pings.get(l, 0) < 0]
@@ -894,16 +897,24 @@ class Backend:
         else:
             self.say("t_no_sel")
 
-    def record(self, link, ms):
+    def record(self, link, ms, strict=True):
+        """Remember one result.  A background scan (strict=False) does not kill a working server for one missed probe:
+        on a slow or lossy line a good server often misses a 4-5 s limit once; it is marked dead on the second miss in a
+        row and rested only after four."""
         h = self.hist.setdefault(link, collections.deque(maxlen=8))
         h.append(ms)
-        self.pings[link] = -1 if ms is None else ms
         if ms is None:
             n = self.fails.get(link, 0) + 1
             self.fails[link] = n
-            if n >= 3:                                   # rest a server that keeps failing for 10 minutes
-                self.quarantine[link] = time.time() + 600
+            if strict or self.pings.get(link, -1) < 0 or n >= 2:
+                self.pings[link] = -1
+                if self.why.get(link) in (None, "ok"):
+                    self.why[link] = "timeout"                   # never "dead, reason: ok"
+            if n >= 4:                                           # rest a server that keeps failing for 5 minutes
+                self.quarantine[link] = time.time() + 300
         else:
+            self.pings[link] = ms
+            self.why[link] = "ok"
             self.fails.pop(link, None)
             self.quarantine.pop(link, None)
 
@@ -1412,10 +1423,10 @@ class Backend:
         def cb(i, ms):
             l = cands[idx[i]]
             res[l] = ms
-            self.record(l, ms)
+            self.record(l, ms, strict=False)
 
         try:
-            ping_many([obs[i] for i in idx], cb, timeout=4, chunk=50, cores=3, workers=50, cancel=stop)
+            ping_many([obs[i] for i in idx], cb, timeout=5, chunk=25, cores=2, workers=20, cancel=stop)
         except CoreError as e:
             self.event("e_core_start_err", "warn", err=str(e))
             return

@@ -64,4 +64,12 @@ assert "VERDICT: WORKS" in txt
 assert "not TLS" in txt and "trust the core test" in txt
 assert "[FAIL] direct" not in txt, "a handshake failure of the Python probe is only a warning"
 assert "f5400000" not in txt
+# verdicts, including Reality
+ok_t = {"ok": True, "stage": "tls", "reason": "open"}; bad_tls = {"ok": False, "stage": "tls", "reason": "tls"}
+V = connreport._verdict
+assert V(False, "timeout", ["1.2.3.4"], [ok_t], "reality", None) == "REALITY_DECOY"
+assert V(False, "timeout", ["1.2.3.4"], [bad_tls], "reality", None) == "REALITY_SILENT"
+assert V(False, "timeout", ["1.2.3.4"], [ok_t], "tls", None) == "REACHABLE_BUT_PROTOCOL_FAILS"
+assert V(False, "timeout", ["1.2.3.4"], [bad_tls], "tls", None) == "TLS_CUT"
+assert V(True, "ok", ["1.2.3.4"], [bad_tls], "reality", None) == "WORKS"
 print("ping debug ok")

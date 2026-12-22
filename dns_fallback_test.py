@@ -108,8 +108,13 @@ real_ctx = D.ssl.create_default_context
 def lax():
     c = real_ctx(); c.check_hostname = False; c.verify_mode = ssl.CERT_NONE; return c
 D.ssl.create_default_context = lax                                   # the test certificate is self-signed
-D.DOH_ENDPOINTS = (("127.0.0.1", "www.cloudflare.com", "cloudflare-dns.com"),)
+D.DOH_ENDPOINTS = (("127.0.0.1", "front.example", "cloudflare-dns.com"),)
 ips, via = D.fallback_resolve("doh.test")
 assert ips == ["93.184.216.30"] and via.startswith("doh 127.0.0.1") and "-> cloudflare-dns.com" in via, (ips, via)
 assert seen["host"] == "cloudflare-dns.com" and seen["accept"] == "application/dns-message", seen
+D.ssl.create_default_context = real_ctx                              # now with real verification: the test cert is unknown
+seen.clear()
+ips, via = D.fallback_resolve("doh.test")
+assert ips == ["93.184.216.30"] and via.startswith("doh 127.0.0.1"), (ips, via)
+assert seen["host"] == "cloudflare-dns.com", "answered after the unverified retry"
 print("dns fallback ok")

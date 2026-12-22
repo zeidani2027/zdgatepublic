@@ -366,11 +366,11 @@ def _dns(r, host, b=None):
     return final
 
 
-def _direct(r, ips, port, sni, tls, host, alpn=None):
+def _direct(r, ips, port, sni, tls, host, alpn=None, sec="tls"):
     """TCP (and TLS) to every address, up to 3.  Returns the list of probe results."""
     out = []
     for ip in ips[:3]:
-        d = probe_detail(ip, port, sni or (None if _is_ip(host) else host), tls, 4, alpn)
+        d = probe_detail(ip, port, sni or (None if _is_ip(host) else host), tls, 6, alpn)
         out.append(d)
         if d["ok"]:
             extra = ""
@@ -379,15 +379,22 @@ def _direct(r, ips, port, sni, tls, host, alpn=None):
                     d.get("version"), d.get("tls_ms", 0), d.get("issuer") or "?", d.get("subject") or "?",
                     " | alpn=%s" % d["alpn"] if d.get("alpn") else "")
             r.ok("direct %s:%s TCP %d ms%s" % (ip, port, d["tcp_ms"], extra))
+        elif d["stage"] == "tcp" and d["reason"] == "tcp_timeout":
+            r.warn("direct %s:%s TCP -> no answer in 6 s | %s | a slow or lossy line does this to a good server too: "
+                   "the core test below decides" % (ip, port, d["err"]))
         elif d["stage"] == "tcp":
             r.bad("direct %s:%s TCP -> %s | %s" % (ip, port, d["reason"], d["err"]))
         else:
             hint = ""
-            if "WRONG_VERSION" in d["err"]:
+            if sec == "reality":
+                hint = " (Reality: a server that answers TCP but stays silent to a TLS hello is down or its IP is filtered after the TCP handshake)"
+            elif "WRONG_VERSION" in d["err"]:
                 hint = " (the port answers this probe with something that is not TLS: a relay / forwarder, an ISP proxy, " \
                        "or a server that only talks to browser-like TLS)"
             r.warn("direct %s:%s TCP ok (%d ms), this probe's TLS handshake fails | %s%s | Python's TLS looks different "
                    "from the core's: trust the core test below" % (ip, port, d["tcp_ms"], d["err"], hint))
+    if sec == "reality" and any(p["ok"] for p in out):
+        r.info("Reality: the TLS answer above (certificate of the decoy site) is what any visitor gets; it does not prove the keys are right")
     return out
 
 
@@ -414,18 +421,25 @@ def _core_log(r, lines):
         r.line("      (the core's log had no error line)")
 
 
-def _core(r, b, link):
-    """One real test through the Xray core with a generous timeout and the core's own log.  Returns (ms|None, why)."""
+def _prep(r, b, link):
+    """The outbound the list test would use.  With TUN up this also pins the server's route outside the tunnel, so the
+    direct probes that follow see the real network and not the VPN."""
     try:
         obs = b._prep_outbounds([link])
     except Exception as e:                                              # noqa: BLE001
-        r.bad("core test: the config could not be prepared: %s" % _err(e))
+        r.bad("the config could not be prepared: %s" % _err(e))
         return None, "prep"
-    ob = obs[0] if obs else None
+    if obs and obs[0] is not None:
+        return obs[0], None
+    return None, b.why.get(link, "nocore")
+
+
+def _core(r, b, link, ob, why0):
+    """One real test through the Xray core with a generous timeout and the core's own log.  Returns (ms|None, why)."""
     if ob is None:
-        why = b.why.get(link, "nocore")
-        r.warn("core test skipped (%s)%s" % (why, ": sing-box.exe is missing" if why == "nocore" else ""))
-        return None, why
+        if why0 != "prep":
+            r.warn("core test skipped (%s)%s" % (why0, ": sing-box.exe is missing" if why0 == "nocore" else ""))
+        return None, why0
     t = time.time()
     try:
         ms, why, lines = engine.ping_debug(ob, 8)
@@ -474,7 +488,7 @@ def _variants(r, b, link, ob):
     return best
 
 
-def _verdict(core_ok, why, dns_ips, probes, tls, variant):
+def _verdict(core_ok, why, dns_ips, probes, sec, variant):
     if core_ok:
         return "WORKS"
     if variant:
@@ -486,7 +500,9 @@ def _verdict(core_ok, why, dns_ips, probes, tls, variant):
     if any(p["ok"] for p in probes):
         if why in ("core", "prep", "nocore"):
             return "CORE_UNAVAILABLE"
-        return "REACHABLE_BUT_PROTOCOL_FAILS"
+        return "REALITY_DECOY" if sec == "reality" else "REACHABLE_BUT_PROTOCOL_FAILS"
+    if sec == "reality" and any(p["stage"] == "tls" for p in probes) and why not in ("core", "prep", "nocore"):
+        return "REALITY_SILENT"
     reasons = {p["reason"] for p in probes}
     for k in ("tls", "reset", "closed", "no_route", "tcp_timeout"):
         if k in reasons:
@@ -501,6 +517,8 @@ _VERDICT_TEXT = {
     "WORKS_WITH_VARIANT": "dead with the saved settings but works with an alternative variant",
     "DNS": "host name cannot be resolved",
     "REACHABLE_BUT_PROTOCOL_FAILS": "port (and TLS) answer but traffic does not pass: transport / key / SNI / Reality settings, or server side",
+    "REALITY_DECOY": "answers like the decoy site but the core cannot pass traffic: Reality public key / short id / flow do not match the server",
+    "REALITY_SILENT": "TCP opens but the server never answers a TLS hello: it is down, or this IP is filtered after the TCP handshake",
     "TLS_CUT": "TCP opens but the TLS handshake is cut (DPI / SNI filtering, or just this probe's fingerprint)",
     "RESET": "connection reset as it opens (filtering)",
     "PORT_CLOSED": "the port refuses connections (server off or port closed)",
@@ -534,23 +552,24 @@ def step_servers(r, b, links, cancel):
         r.sub("3.%d  %s" % (n, scrub(info["name"])[:70]))
         try:
             net, sec, sni, alpn = _describe(r, b, link, info)
+            ob, why0 = _prep(r, b, link)
             udp = info["proto"] in backend.UDP_PROTOS
             if udp:
                 r.info("%s runs over UDP/QUIC: a direct TCP/TLS check is not possible, the core test decides" % info["proto"])
                 ips, probes = [info["host"]], []
             else:
                 ips = _dns(r, info["host"], b)
-                probes = _direct(r, ips, info["port"], sni, sec == "tls", info["host"], alpn) if ips else []
-            ms, why = _core(r, b, link)
+                probes = _direct(r, ips, info["port"], sni, sec in ("tls", "reality"), info["host"], alpn, sec) if ips else []
+            ms, why = _core(r, b, link, ob, why0)
             variant = None
             can_try = (udp or any(p["ok"] for p in probes)) and ms is None and why not in ("nocore", "prep", "core")
             if can_try and tried_variants < MAX_VARIANT_SERVERS and not cancel.is_set():
                 tried_variants += 1
                 variant = _variants(r, b, link, info["outbound"])
-            v = _verdict(ms is not None, why, ips, probes, sec == "tls", variant)
+            v = _verdict(ms is not None, why, ips, probes, sec, variant)
             (r.ok if v.startswith("WORKS") else r.bad)("VERDICT: %s - %s" % (v, _VERDICT_TEXT.get(v, "")))
             results.append({"link": link, "name": info["name"], "port": str(info["port"]), "sec": sec, "net": net,
-                            "proto": info["proto"], "verdict": v, "core_ok": ms is not None,
+                            "proto": info["proto"], "verdict": v, "core_ok": ms is not None, "ms": ms,
                             "direct_ok": any(p["ok"] for p in probes), "tcp_ok": any(p["ok"] or p["stage"] == "tls" for p in probes),
                             "udp": udp})
         except Exception as e:                                          # noqa: BLE001
@@ -598,6 +617,19 @@ def step_summary(r, facts, results, b):
                          "or the whole list is dead. Compare with the same servers on another network/device.")
         if any(x["verdict"] == "REACHABLE_BUT_PROTOCOL_FAILS" for x in results):
             notes.append("Some servers accept TCP/TLS but carry no traffic: check key, UUID, SNI, Reality public key / short id, flow, path and transport with the provider.")
+        mss = sorted(x["ms"] for x in working if x.get("ms"))
+        slowones = [x for x in working if x.get("ms") and x["ms"] > 3500]
+        if (mss and mss[len(mss) // 2] > 1800) or len(slowones) >= 2:
+            notes.append("The line to the servers is slow or lossy (median %d ms, %d server(s) above 3.5 s). The list test "
+                         "gives up at 4-5 s, so good servers can look dead there. Zdgate now tests longer and fewer at a "
+                         "time on such a line, and a single missed scan no longer marks a server dead." %
+                         (mss[len(mss) // 2] if mss else 0, len(slowones)))
+        if any(x["verdict"] == "REALITY_DECOY" for x in results):
+            notes.append("A Reality server answers like its decoy site but carries no traffic: compare its public key, short id "
+                         "and flow with a Reality server of the same list that works.")
+        if any(x["verdict"] == "REALITY_SILENT" for x in results):
+            notes.append("A Reality server opens TCP but never answers TLS: if other servers of the same list work with the same "
+                         "keys, that server (or its IP) is down or filtered - nothing to fix on this PC.")
         if any(x["verdict"] == "WORKS_WITH_VARIANT" for x in results):
             notes.append("Some servers need a variant (fingerprint/fragment/ALPN): turn on the compatibility option so Zdgate saves it.")
         for n in notes:
