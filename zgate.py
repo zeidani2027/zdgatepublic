@@ -2913,6 +2913,8 @@ class MainWindow(QWidget):
         lay.addLayout(tl)
         check(tr("bypass_ir"), "bypass_ir")
         check(tr("auto_switch"), "auto_switch")
+        combo(tr("switch_mode"), [(tr("sm_stable"), "stable"), (tr("sm_balanced"), "balanced"), (tr("sm_fast"), "fast")],
+              b.cfg.get("switch_mode", "stable"), lambda v: b.set_cfg("switch_mode", v))
         check(tr("compat"), "compat", tr("compat_hint"))
         check(tr("kill_switch"), "kill_switch", tr("kill_switch_hint"))
         check(tr("fast_dns"), "fast_dns", tr("fast_dns_hint"))

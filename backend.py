@@ -32,7 +32,7 @@ from parsers import extract_links, fetch_subscription, parse_link
 CFG_FILE = os.path.join(DATA_DIR, "zvpn.json")
 DEFAULTS = {"groups": [], "selected": {"gid": "", "link": ""}, "mode": "system",
             "socks_port": 10808, "http_port": 10809, "auto_switch": True,
-            "interval": 10, "fail_limit": 2, "gain_pct": 25, "bypass_ir": True,
+            "interval": 10, "fail_limit": 2, "gain_pct": 25, "switch_mode": "stable", "bypass_ir": True,
             "theme": "light", "lang": "en", "close_to_tray": True, "tun": False,
             "watch_clipboard": True, "compat": True, "variants": {}, "kill_switch": True,
             "fast_dns": True, "slow_kbps": 120, "share_on": False, "share_in": "", "share_out": "",
@@ -141,6 +141,8 @@ class Backend:
         self.slow_n, self._speed_due, self._last_speed = 0, 0.0, 0.0
         self._usage_dirty = False
         self.active_tag, self.rot, self.better, self.last_switch = "srv-0", 0, (None, 0), 0.0
+        self.better_since, self._weak_n = (None, 0.0), 0
+        self.switch_log = collections.deque(maxlen=12)       # times of switches that were not forced by a dead server
         self.test_prog = {}                # group id / "_all" -> [done, total]
         self.checked = set()               # (gid, link) ticked for deletion
         self.fetching = set()
@@ -901,7 +903,7 @@ class Backend:
         """Remember one result.  A background scan (strict=False) does not kill a working server for one missed probe:
         on a slow or lossy line a good server often misses a 4-5 s limit once; it is marked dead on the second miss in a
         row and rested only after four."""
-        h = self.hist.setdefault(link, collections.deque(maxlen=8))
+        h = self.hist.setdefault(link, collections.deque(maxlen=12))
         h.append(ms)
         if ms is None:
             n = self.fails.get(link, 0) + 1
@@ -917,6 +919,82 @@ class Backend:
             self.why[link] = "ok"
             self.fails.pop(link, None)
             self.quarantine.pop(link, None)
+
+    # ------------------------------------------------------------------ stable server choice
+    def switch_allowed(self, now):
+        """At most 3 switches per hour that are not a reaction to a dead server."""
+        return sum(1 for t in self.switch_log if now - t < 3600) < 3
+
+    def stats_text(self, link):
+        h = [x for x in (self.hist.get(link) or [])]
+        ok = sorted(x for x in h if x is not None)
+        if not h:
+            return "no data"
+        return "median %s, %d%% ok, %d samples" % ("%d ms" % ok[len(ok) // 2] if ok else "-", 100 * len(ok) // len(h), len(h))
+
+    def proven(self, link):
+        """Enough samples and almost no misses: a lucky pair of fast pings does not make a server good."""
+        h = list(self.hist.get(link) or [])
+        return len(h) >= 6 and sum(1 for x in h if x is not None) / float(len(h)) >= 0.9
+
+    def pick_candidate(self, alive):
+        """Best alive server, preferring ones with a proven record.  alive = [(score, link)] sorted."""
+        for _sc, l in alive:
+            if self.proven(l):
+                return l
+        return alive[0][1] if alive else None
+
+    def current_health(self, cur, live, base):
+        """('good' | 'weak' | 'bad', detail) for the connected server from its recent probes."""
+        h = list(self.hist.get(cur) or [])[-12:]
+        if len(h) < 3:
+            return "good", ""                                     # too little data to judge a server
+        ok = sorted(x for x in h if x is not None)
+        rate = len(ok) / float(len(h))
+        p50 = ok[len(ok) // 2] if ok else None
+        limit = max(800, 2 * base) if base else 800
+        sp = self.speed.get(cur)
+        slow = bool(sp and time.time() - sp[1] < 1800 and sp[0] < float(self.cfg.get("slow_kbps", 120)))
+        detail = "median %s, %d%% ok of %d%s" % ("%d ms" % p50 if p50 is not None else "-", int(rate * 100), len(h),
+                                                 ", slow transfer" if slow else "")
+        if rate < 0.5 or (live is None and all(x is None for x in h[-3:])):
+            return "bad", detail
+        if rate < 0.9 or (p50 is not None and p50 > limit) or slow:
+            return "weak", detail
+        return "good", detail
+
+    def decide_switch(self, cur, live, alive, base, now, forced=False):
+        """Stable / balanced policy.  A working server is kept; -> (link, why, detail) or None.
+        stable: leave only when the current server is unhealthy.  balanced: also leave for a much better,
+        proven server after 5 minutes and 30 minutes on the current one."""
+        health, detail = self.current_health(cur, live, base)
+        self._weak_n = self._weak_n + 1 if health != "good" else 0
+        cand = self.pick_candidate(alive)
+        if cand is None:
+            self.better_since = (None, 0.0)
+            return None
+        why_text = "current: %s; new: %s" % (detail, self.stats_text(cand))
+        if health == "bad":
+            if now - self.last_switch > 20:
+                return cand, "w_weak", why_text
+            return None
+        if health == "weak" and self._weak_n >= 3:                # three scans in a row (about 30 s)
+            if self.switch_allowed(now) and (forced or now - self.last_switch > 120):
+                return cand, "w_weak", why_text
+            return None
+        if self.cfg.get("switch_mode", "stable") == "balanced":
+            cs, bs = self.score(cur), self.score(cand)
+            if cs is not None and bs is not None and bs < cs * 0.5 and cs - bs >= 200 and self.proven(cand):
+                bl, since = self.better_since
+                if bl != cand:
+                    self.better_since = (cand, now)
+                    return None
+                if now - since >= 300 and now - self.last_switch >= 1800 and self.switch_allowed(now):
+                    self.better_since = (None, 0.0)
+                    return cand, "w_faster", why_text
+                return None
+        self.better_since = (None, 0.0)
+        return None
 
     def score(self, link):
         """Lower is better: smoothed latency + jitter, heavily penalising failures."""
@@ -1239,7 +1317,7 @@ class Backend:
             if tag and tag != self.active_tag:
                 self.retired.append((tag, time.time()))
 
-    def hot_switch(self, gid, link, why):
+    def hot_switch(self, gid, link, why, detail=""):
         """Move new connections to another server instantly, without restarting the core."""
         info = self.get_info(link)
         if not info or not self.hot or self.state != "on":
@@ -1278,8 +1356,12 @@ class Backend:
             self._usage_add(sw=1)
             if ms is not None:
                 self.record(link, ms)
+            if why in ("w_weak", "w_faster", "w_slow"):
+                self.switch_log.append(time.time())
             self.event("e_switched", "ok", why=why, name=info["name"],
                        ms=("%d ms" % ms) if ms is not None else "—")
+            if detail:
+                self.event("e_switch_why", "info", detail=detail)
             return True
         finally:
             self.switching = False
@@ -1442,10 +1524,11 @@ class Backend:
             return
         alive = sorted((self.score(l), l) for l in cands if l != cur and res.get(l) is not None)
         cur_dead = live is None and res.get(cur) is None
+        mode = self.cfg.get("switch_mode", "stable")
         if cur_dead:
             self.cur_ping = None
             if alive:
-                self.hot_switch(gid, alive[0][1], "w_down")
+                self.hot_switch(gid, (alive[0][1] if mode == "fast" else self.pick_candidate(alive)), "w_down")
             else:
                 self.event("e_no_alive", "warn")
             self.better = (None, 0)
@@ -1453,15 +1536,22 @@ class Backend:
         if not alive:
             self.better = (None, 0)
             return
-        self.stage_standby(alive[0][1])
+        self.stage_standby(alive[0][1] if mode == "fast" else self.pick_candidate(alive))
         now = time.time()
         if now - self._last_speed > 180 or (self._speed_due and now >= self._speed_due):
             self._speed_due = 0.0
             fast = self.measure_speeds(cur, [l for _s, l in alive[:3]], stop)
-            if fast and now - self.last_switch > 30:
-                self.hot_switch(gid, fast, "w_slow")
+            if fast and (now - self.last_switch > 30 if mode == "fast"
+                         else now - self.last_switch > 120 and self.switch_allowed(now)):
+                self.hot_switch(gid, fast, "w_slow", "transfer speed of the current server stayed below the limit")
                 self.better = (None, 0)
                 return
+        if mode != "fast":
+            base = min((res[l] for l in cands if res.get(l) is not None), default=None)
+            pick = self.decide_switch(cur, live, alive, base, now, forced)
+            if pick:
+                self.hot_switch(gid, pick[0], pick[1], pick[2])
+            return
         cs, (bs, best) = self.score(cur), alive[0]
         gain = 1.0 - float(self.cfg.get("gain_pct", 25)) / 100.0
         if cs is not None and bs < cs * gain and cs - bs >= 40 and (forced or time.time() - self.last_switch > 20):

@@ -189,6 +189,12 @@ def step_system(r, b, app_version):
         except Exception as e:                                          # noqa: BLE001
             ver = "could not run: %s" % _err(e) if isinstance(e, OSError) else "?"
         r.ok("xray: %s | %s" % (ver, xray))
+        try:
+            want = engine.core_wants_flat(xray)
+            r.info("outbound settings form this core needs: %s" % (
+                ", ".join("%s=%s" % (k, "flat (converted automatically)" if v else "vnext") for k, v in want.items())))
+        except Exception as e:                                          # noqa: BLE001
+            r.warn("could not ask the core which outbound form it needs: %s" % _err(e))
     sb = sbcore.find_singbox()
     r.info("sing-box: %s" % (sb or "not found (TUIC / AnyTLS / Hysteria1 links cannot be tested)"))
     try:

@@ -201,8 +201,12 @@ def api_override(port, tag):
 def api_add_outbound(port, tag, outbound):
     outbound = sbcore.resolve_one(outbound)
     path = os.path.join(DATA_DIR, "ob-%s.json" % tag)
+    xray = find_xray()
+    obs = expand(outbound, tag)
+    if xray:
+        obs = [adapt_outbound(xray, o) if isinstance(o, dict) else o for o in obs]
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"outbounds": expand(outbound, tag)}, f)
+        json.dump({"outbounds": obs}, f)
     try:
         return _api(port, "ado", path)
     finally:
@@ -244,7 +248,113 @@ def _wait_port(port, proc, timeout=6.0):
     return False
 
 
+# ---------------------------------------------------------------- outbound settings format of the installed core
+# Newer Xray cores removed "settings.vnext" for VLESS (and may for VMess) in favour of flat settings:
+#   {"address", "port", "id", "encryption", "flow", "level"}.  Zdgate keeps vnext internally and converts when the core
+# is started or an outbound is added, once it has asked THIS core which form it accepts.
+_FLAT_CACHE = {}
+_FLAT_PROBES = {
+    "vless": {"protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [
+        {"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]}]}},
+    "vmess": {"protocol": "vmess", "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [
+        {"id": "00000000-0000-0000-0000-000000000001", "security": "auto"}]}]}},
+}
+
+
+def to_flat(ob):
+    """An outbound in the old vnext/users form -> the flat form.  Anything else is returned unchanged."""
+    st = ob.get("settings") or {}
+    vn = st.get("vnext")
+    if ob.get("protocol") not in ("vless", "vmess") or not vn:
+        return ob
+    node = vn[0]
+    user = dict((node.get("users") or [{}])[0])
+    flat = {k: v for k, v in st.items() if k != "vnext"}
+    flat["address"], flat["port"] = node.get("address"), node.get("port")
+    if ob["protocol"] == "vmess" and not user.get("alterId"):
+        user.pop("alterId", None)                                       # ignored by every core for years
+    flat.update(user)
+    out = dict(ob)
+    out["settings"] = flat
+    return out
+
+
+def _core_env(xray):
+    return dict(os.environ, XRAY_LOCATION_ASSET=os.path.dirname(xray))
+
+
+def _flat_by_version(xray):
+    try:
+        out = subprocess.run([xray, "version"], capture_output=True, timeout=8, stdin=subprocess.DEVNULL,
+                             cwd=os.path.dirname(xray), env=_core_env(xray),
+                             creationflags=0x08000000 if IS_WIN else 0).stdout.decode("utf-8", "replace")
+        import re
+        m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+        return bool(m) and tuple(int(x) for x in m.groups()) >= (26, 12, 0)
+    except Exception:                                                   # noqa: BLE001
+        return False
+
+
+def _probe_flat(xray, proto):
+    """True when this core refuses the vnext form of `proto` (it asks the core: `xray run -test`)."""
+    cfg = {"log": {"loglevel": "none"},
+           "inbounds": [{"protocol": "socks", "listen": "127.0.0.1", "port": 10999, "settings": {}}],
+           "outbounds": [_FLAT_PROBES[proto]]}
+    path = os.path.join(DATA_DIR, "probe-%s.json" % proto)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f)
+        r = subprocess.run([xray, "run", "-test", "-c", path], capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+                           cwd=os.path.dirname(xray), env=_core_env(xray), creationflags=0x08000000 if IS_WIN else 0)
+        out = (r.stdout + r.stderr).decode("utf-8", "replace").lower()
+    except Exception:                                                   # noqa: BLE001
+        return _flat_by_version(xray)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if r.returncode != 0 and "vnext" in out and ("removed" in out or "migrated" in out or "flat" in out):
+        return True
+    if r.returncode == 0:
+        return False
+    return _flat_by_version(xray)
+
+
+def core_wants_flat(xray):
+    """{'vless': bool, 'vmess': bool}: does the installed core need the flat form?  Asked once per core file."""
+    try:
+        st = os.stat(xray)
+        key = (xray, st.st_mtime, st.st_size)
+    except OSError:
+        key = (xray, 0, 0)
+    hit = _FLAT_CACHE.get(key)
+    if hit is None:
+        hit = {proto: _probe_flat(xray, proto) for proto in _FLAT_PROBES}
+        _FLAT_CACHE.clear()
+        _FLAT_CACHE[key] = hit
+    return hit
+
+
+def adapt_outbound(xray, ob):
+    want = core_wants_flat(xray)
+    if want.get(ob.get("protocol")) and (ob.get("settings") or {}).get("vnext"):
+        return to_flat(ob)
+    return ob
+
+
+def adapt_config(xray, cfg):
+    obs = cfg.get("outbounds") or []
+    if not any((o.get("settings") or {}).get("vnext") for o in obs if isinstance(o, dict)):
+        return cfg
+    new = dict(cfg)
+    new["outbounds"] = [adapt_outbound(xray, o) if isinstance(o, dict) else o for o in obs]
+    return new
+
+
 def _spawn(xray, cfg, tag):
+    cfg = adapt_config(xray, cfg)
     path = os.path.join(DATA_DIR, "run-%s.json" % tag)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f)
