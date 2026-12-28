@@ -82,7 +82,7 @@ def pin_ip(ob):
 
 def prepare(ob, dns=False):
     """Copy of `ob` that the current Xray accepts: "insecure" links get a pinned certificate."""
-    if dns:
+    if dns or ob.get("_ip_index") is not None:
         ob = pin_dns(ob)
     if needs_ip_pin(ob):                     # after the DNS pin: that one turns host names into IPs
         ob = pin_ip(ob)
@@ -103,7 +103,8 @@ def prepare(ob, dns=False):
 
 
 def prepare_many(obs, workers=24, dns=False):
-    if not dns and not any((o or {}).get("streamSettings", {}).get("_insecure") or needs_ip_pin(o) for o in obs):
+    if not dns and not any((o or {}).get("streamSettings", {}).get("_insecure") or needs_ip_pin(o)
+                           or (o or {}).get("_ip_index") is not None for o in obs):
         return list(obs)
     with ThreadPoolExecutor(max_workers=workers) as ex:
         return list(ex.map(lambda o: prepare(o, dns) if o else o, obs))
@@ -121,8 +122,58 @@ def _addr(ob):
     return None
 
 
-def variants(ob):
-    """Alternative ways to reach the same server: [(name, outbound)] most promising first."""
+FP_MORE = ("android", "edge", "safari", "360", "qq", "random", "randomizednoalpn")
+FRAG_PROFILES = {                       # TLS ClientHello split in different ways: DPI boxes differ in what they can reassemble
+    "frag-small": {"packets": "tlshello", "length": "10-30", "interval": "5-10"},
+    "frag-mid": {"packets": "tlshello", "length": "50-100", "interval": "10-30"},
+    "frag-big": {"packets": "tlshello", "length": "200-400", "interval": "1-5"},
+    "frag-slow": {"packets": "tlshello", "length": "20-60", "interval": "30-60"},
+}
+VIA = "via:"                            # remembered name of the variant "reach this server through another working server"
+
+
+def variants(ob, extended=False):
+    """Alternative ways to reach the same server: [(name, outbound)] most promising first.
+    extended=True adds the long tail (more browser fingerprints, other fragment sizes, TLS 1.2 only, Go's own TLS)
+    that is only worth trying for a server whose port answers but which still carries no traffic."""
+    out = _base_variants(ob)
+    if extended:
+        out += _extended_variants(ob)
+    return out
+
+
+def _extended_variants(ob):
+    out = []
+    if ob.get("_sb"):
+        return out
+    ss = ob.get("streamSettings") or {}
+    sec, net = ss.get("security"), ss.get("network")
+    if sec in ("tls", "reality") and net != "hysteria":
+        key = "tlsSettings" if sec == "tls" else "realitySettings"
+        cur = (ss.get(key) or {}).get("fingerprint", "")
+        for fp in FP_MORE:
+            if fp != cur:
+                o = copy.deepcopy(ob)
+                o["streamSettings"][key]["fingerprint"] = fp
+                out.append(("fp-" + fp, o))
+        for name, prof in FRAG_PROFILES.items():
+            out.append((name, dict(ob, _frag=dict(prof))))
+            o = copy.deepcopy(ob)
+            o["streamSettings"][key]["fingerprint"] = "chrome"
+            o["_frag"] = dict(prof)
+            out.append((name + "+chrome", o))
+    if sec == "tls":
+        o = copy.deepcopy(ob)
+        o["streamSettings"]["tlsSettings"]["maxVersion"] = "1.2"
+        out.append(("tls12", o))
+        if (ss.get("tlsSettings") or {}).get("fingerprint"):
+            o = copy.deepcopy(ob)
+            o["streamSettings"]["tlsSettings"].pop("fingerprint", None)
+            out.append(("fp-go", o))                      # Go's own TLS stack: a different ClientHello from every browser
+    return out
+
+
+def _base_variants(ob):
     out = []
     if ob.get("_sb"):
         return out
@@ -172,7 +223,19 @@ def variants(ob):
 
 
 def by_name(ob, name):
-    for n, o in variants(ob):
+    if name.startswith("ip") and name[2:].isdigit() and int(name[2:]) >= 2:      # another address of the same host name
+        return dict(copy.deepcopy(ob), _ip_index=int(name[2:]) - 1)
+    for n, o in variants(ob, True):
         if n == name:
             return o
     return ob
+
+
+def via_variant(ob, via_ob):
+    """`ob` reached through another (working) server: the connection to it is dialled by `via_ob`."""
+    return dict(copy.deepcopy(ob), _via=copy.deepcopy(via_ob))
+
+
+def ip_variants(ob, n_ips):
+    """Same server at its other addresses (a host name with several A records), keeping SNI / Host."""
+    return [("ip%d" % k, dict(copy.deepcopy(ob), _ip_index=k - 1)) for k in range(2, min(n_ips, 4) + 1)]

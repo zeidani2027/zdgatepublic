@@ -103,6 +103,15 @@ def is_url(s):
     return s.lower().startswith(("http://", "https://"))
 
 
+
+def _is_ip_literal(host):
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
 class Backend:
     SUB_HIDDEN_MIN = 300          # while the window is hidden, refresh at most every 5 minutes
 
@@ -257,7 +266,22 @@ class Backend:
         info = self.get_info(link)
         ob = info["outbound"]
         name = self.cfg.get("variants", {}).get(link)
-        return compat.by_name(ob, name) if name else ob
+        if not name:
+            return ob
+        if name.startswith(compat.VIA):                          # reached through another server
+            w = name[len(compat.VIA):]
+            if w != link and self.is_real(w):
+                return compat.via_variant(ob, self.plain_ob(w))
+            return ob                                            # that server is gone: try directly
+        return compat.by_name(ob, name)
+
+    def plain_ob(self, link):
+        """A server's outbound as a helper hop: its own remembered variant (not a via one), ready for Xray."""
+        ob = self.get_info(link)["outbound"]
+        name = self.cfg.get("variants", {}).get(link)
+        if name and not name.startswith(compat.VIA):
+            ob = compat.by_name(ob, name)
+        return compat.prepare(ob, dns=bool(self.cfg.get("fast_dns", True)))
 
     def ob_for(self, link):
         """Outbound ready for Xray (certificate pinned when the link asked for "insecure")."""
@@ -677,6 +701,15 @@ class Backend:
         return json.dumps(cfg, indent=2, ensure_ascii=False)
 
     # ------------------------------------------------------------------ testing
+    def _pin(self, ob):
+        """tun.pin_outbound, also for the helper server of a "via" variant (its IPs must stay outside the tunnel too)."""
+        ob, ips = tunmod.pin_outbound(ob)
+        if ob.get("_via"):
+            vob, vips = tunmod.pin_outbound(ob["_via"])
+            ob["_via"] = vob
+            ips = list(ips) + list(vips)
+        return ob, ips
+
     def _prep_outbounds(self, links):
         """Outbounds for testing; in TUN mode their hosts are pinned to IPs and routed outside the tunnel."""
         obs = []
@@ -688,7 +721,7 @@ class Backend:
                 continue
             if self.tun.up_ok:
                 try:
-                    ob, ips = tunmod.pin_outbound(ob)
+                    ob, ips = self._pin(ob)
                     self.tun.add_routes(ips)
                 except CoreError:
                     ob = None
@@ -822,46 +855,92 @@ class Backend:
                     self.why[l] = r
         if reach and self.cfg.get("compat"):
             self.compat_search(reach)
+        silent = [l for l in dead if self.pings.get(l, 0) < 0 and self.why.get(l) in ("closed", "tcp_timeout", "no_route", "reset")]
+        if silent and self.cfg.get("compat"):
+            self.via_search(silent)
         left = sum(1 for l in dead if self.pings.get(l, 0) < 0)
         fixed = before - left
         self.event("e_heal_done", "ok" if fixed else "warn", fixed=fixed, left=left)
         self.save()
         self.notify("list")
 
-    def compat_search(self, links):
-        """Try alternative connection variants for servers that do not answer; remember what works."""
-        if not self.cfg.get("compat"):
-            return 0
-        jobs = []
-        for l in links[:30]:
-            if not self.is_real(l):
-                continue
-            for name, vo in compat.variants(self.get_info(l)["outbound"])[:9]:
-                jobs.append((l, name, vo))
+    def _try_variants(self, jobs, timeout=5):
+        """jobs = [(link, name, outbound)] -> {link: (name, ms)}: the fastest variant that answers, per link."""
         if not jobs:
-            return 0
+            return {}
         obs = compat.prepare_many([j[2] for j in jobs])
         res = [None] * len(jobs)
 
         def cb(i, ms):
             res[i] = ms
         try:
-            ping_many(obs, cb, timeout=5, cores=3, workers=40)
+            ping_many(obs, cb, timeout=timeout, cores=3, workers=40)
         except CoreError:
-            return 0
+            return {}
         best = {}
         for (l, name, _o), ms in zip(jobs, res):
             if ms is not None and ms >= 0 and (l not in best or ms < best[l][1]):
                 best[l] = (name, ms)
+        return best
+
+    def _remember_variants(self, best):
         for l, (name, ms) in best.items():
             self.cfg.setdefault("variants", {})[l] = name
             self.pings[l] = ms
-            self.event("e_compat", "ok", name=self.get_info(l)["name"], how=name)
+            self.why[l] = "ok"
+            how = name
+            if name.startswith(compat.VIA):
+                w = name[len(compat.VIA):]
+                how = "via " + (self.get_info(w)["name"] if self.is_real(w) else "another server")
+            self.event("e_compat", "ok", name=self.get_info(l)["name"], how=how)
         if len(self.cfg.get("variants", {})) > 3000:
             self.cfg["variants"] = {}
         if best:
             self.save()
             self.notify("list")
+
+    def compat_search(self, links):
+        """Try alternative connection variants for servers that do not answer; remember what works.
+        Tier 1: the usual variants.  Tier 2 (only servers still silent): the long tail - more browser fingerprints,
+        other TLS fragment sizes, TLS 1.2, Go's own TLS, and the host's other addresses."""
+        if not self.cfg.get("compat"):
+            return 0
+        links = [l for l in links[:30] if self.is_real(l)]
+        jobs = [(l, name, vo) for l in links for name, vo in compat.variants(self.get_info(l)["outbound"])[:9]]
+        best = self._try_variants(jobs)
+        rest = [l for l in links if l not in best][:8]
+        jobs2 = []
+        for l in rest:
+            ob = self.get_info(l)["outbound"]
+            jobs2 += [(l, name, vo) for name, vo in compat.variants(ob, True)[len(compat.variants(ob)):]]
+            host = compat._addr(ob)
+            if host and not _is_ip_literal(host):
+                jobs2 += [(l, name, vo) for name, vo in compat.ip_variants(ob, len(dnsfast.resolve(host)))]
+        best.update(self._try_variants(jobs2, timeout=6))
+        self._remember_variants(best)
+        return len(best)
+
+    def via_search(self, links):
+        """Servers whose own address gets no answer from here (refused / silent): try reaching them THROUGH a server
+        that works.  If that works the server is alive and only the path from this network is blocked."""
+        if not self.cfg.get("compat"):
+            return 0
+        alive = sorted((ms, l) for l, ms in self.pings.items() if ms is not None and ms >= 0 and self.is_real(l))
+        if not alive:
+            return 0
+        jobs = []
+        for l in [x for x in links if self.is_real(x)][:6]:
+            tgt = self.get_info(l)["outbound"]
+            used = 0
+            for _ms, w in alive[:8]:
+                if w == l or compat._addr(self.get_info(w)["outbound"]) == compat._addr(tgt):
+                    continue
+                jobs.append((l, compat.VIA + w, compat.via_variant(tgt, self.plain_ob(w))))
+                used += 1
+                if used >= 2:
+                    break
+        best = self._try_variants(jobs, timeout=8)
+        self._remember_variants(best)
         return len(best)
 
     def diagnose_link(self, link):
@@ -1099,7 +1178,7 @@ class Backend:
         """Start the core for `link`; returns the server IPs (TUN host routes)."""
         ob, ips = self.ob_for(link), []
         if tun_on:
-            ob, ips = tunmod.pin_outbound(ob)
+            ob, ips = self._pin(ob)
         s, h = self.ports()
         api = free_ports(1)[0]
         cfg = build_run_config(ob, s, h, bool(self.cfg["bypass_ir"]) and not tun_on, api_port=api)
@@ -1189,8 +1268,8 @@ class Backend:
 
     def _connect_thread(self, gid, link):
         try:
-            if self.cfg.get("compat") and self.pings.get(link, 0) < 0 and link not in self.cfg.get("variants", {}):
-                self.compat_search([link])
+            if self.cfg.get("compat") and self.pings.get(link, 0) < 0:
+                self.compat_search([link])                      # also when a remembered variant exists: it may have gone stale
             info = self.connect_core(gid, link)
         except tunmod.NeedAdmin:
             self._set_state("off")
@@ -1280,7 +1359,7 @@ class Backend:
             ob = self.ob_for(link)
             if self.tun.up_ok:
                 try:
-                    ob, ips = tunmod.pin_outbound(ob)
+                    ob, ips = self._pin(ob)
                     self.tun.add_routes(ips)
                 except CoreError as e:
                     self.event("e_add_fail", "warn", name=info["name"], err=str(e)[:120])

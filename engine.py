@@ -73,8 +73,24 @@ FRAGMENT = {"packets": "tlshello", "length": "100-200", "interval": "10-20"}
 
 
 def expand(ob, tag):
-    """Outbound(s) for `tag`. A private "_frag" flag adds a TLS-fragment helper outbound next to it."""
+    """Outbound(s) for `tag`.  Private keys: "_frag" (True or a fragment profile) adds a TLS-fragment helper outbound,
+    "_pin" a helper that sends the connection to the real IP, "_via" (another server's outbound) makes the connection to
+    this server go through that server."""
     ob = dict(ob)
+    via = ob.pop("_via", None)
+    ob.pop("_ip_index", None)
+    out = _expand_one(ob, tag)
+    if via:
+        vtag = "via-" + tag
+        last = out[-1]                                  # the outermost dialer: the helper when there is one
+        ss = dict(last.get("streamSettings") or {})
+        ss["sockopt"] = dict(ss.get("sockopt") or {}, dialerProxy=vtag)
+        last["streamSettings"] = ss
+        out = out + _expand_one(dict(via), vtag)
+    return out
+
+
+def _expand_one(ob, tag):
     frag = ob.pop("_frag", False)
     pin = ob.pop("_pin", None)
     ob["tag"] = tag
@@ -97,7 +113,8 @@ def expand(ob, tag):
     ftag = "frag-" + tag
     ss["sockopt"] = dict(ss.get("sockopt") or {}, dialerProxy=ftag)
     ob["streamSettings"] = ss
-    return [ob, {"protocol": "freedom", "tag": ftag, "settings": {"fragment": dict(FRAGMENT)}}]
+    profile = dict(frag) if isinstance(frag, dict) else dict(FRAGMENT)
+    return [ob, {"protocol": "freedom", "tag": ftag, "settings": {"fragment": profile}}]
 
 
 def build_run_config(outbound, socks_port, http_port, bypass_ir=True, api_port=None):

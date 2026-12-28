@@ -372,6 +372,34 @@ def _dns(r, host, b=None):
     return final
 
 
+def _via_tcp(ip, port, timeout=6):
+    """TCP connect to ip:port THROUGH the connected VPN (its local SOCKS port): 'open' | 'refused' | 'timeout' | 'error' | None
+    (None = no VPN connected).  It answers 'is the server alive for somebody else?'."""
+    sp = dnsfast.PROXY_PORT
+    if not sp:
+        return None
+    try:
+        s = socket.create_connection(("127.0.0.1", sp), timeout=3)
+    except OSError:
+        return None
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            return "error"
+        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(ip) + struct.pack("!H", int(port)))
+        rep = s.recv(10)
+        if len(rep) < 2:
+            return "error"
+        return {0: "open", 5: "refused", 4: "refused", 3: "refused", 6: "timeout"}.get(rep[1], "error")
+    except socket.timeout:
+        return "timeout"
+    except OSError:
+        return "error"
+    finally:
+        s.close()
+
+
 def _direct(r, ips, port, sni, tls, host, alpn=None, sec="tls"):
     """TCP (and TLS) to every address, up to 3.  Returns the list of probe results."""
     out = []
@@ -463,42 +491,84 @@ def _core(r, b, link, ob, why0):
     return None, why
 
 
-def _variants(r, b, link, ob):
-    """Try the alternative connection variants and report which one works."""
-    vs = compat.variants(ob)[:9]
+def _run_variants(r, vs, timeout, label):
     if not vs:
         return None
-    r.info("trying %d alternative ways to connect (fingerprint, fragment, ALPN, SNI, mux ...)" % len(vs))
+    r.info("trying %d %s" % (len(vs), label))
     obs = compat.prepare_many([v[1] for v in vs])
     res = [None] * len(vs)
 
     def cb(i, ms):
         res[i] = ms
     try:
-        engine.ping_many(obs, cb, timeout=6, chunk=len(vs), cores=1, workers=len(vs))
+        engine.ping_many(obs, cb, timeout=timeout, chunk=len(vs), cores=1, workers=len(vs))
     except engine.CoreError as e:
         r.warn("variants could not run: %s" % scrub(e)[:160])
         return None
     best = None
     for (name, _o), ms in zip(vs, res):
         if ms is not None and ms >= 0:
-            r.ok("variant %-12s works: %d ms" % (name, ms))
+            r.ok("variant %-16s works: %d ms" % (name[:60], ms))
             if best is None or ms < best[1]:
                 best = (name, ms)
         else:
-            r.info("variant %-12s fails" % name)
+            r.info("variant %-16s fails" % name[:60])
+    return best
+
+
+def _variants(r, b, link, ob, via_links=()):
+    """Try ways to reach the same server: usual variants, then the long tail and other addresses, then through a
+    server that works.  Returns (name, ms) of the fastest that answers, or None."""
+    best = _run_variants(r, compat.variants(ob)[:9], 6, "alternative ways to connect (fingerprint, fragment, ALPN, SNI, mux ...)")
+    if not best:
+        more = compat.variants(ob, True)[len(compat.variants(ob)):]
+        host = compat._addr(ob)
+        if host and not _is_ip(host):
+            more += compat.ip_variants(ob, len(dnsfast.resolve(host)))
+        best = _run_variants(r, more[:30], 7, "more ways (other fingerprints, fragment sizes, TLS 1.2, other addresses)")
+    if not best:
+        vs = []
+        for w in via_links:
+            if w != link and compat._addr(b.get_info(w)["outbound"]) != compat._addr(ob):
+                vs.append((compat.VIA + w, compat.via_variant(ob, b.plain_ob(w))))
+            if len(vs) >= 2:
+                break
+        best = _run_variants(r, [(n, o) for n, o in vs], 9, "way(s) through a server that works")
+        if best:
+            r.ok("-> this server is alive: only the direct path from this network is blocked; it works THROUGH another server")
     if best:
-        r.ok("-> this server works with variant '%s': Zdgate can remember it" % best[0])
+        r.ok("-> this server works with '%s': Zdgate can remember it" % (
+            "via " + b.get_info(best[0][len(compat.VIA):])["name"] if best[0].startswith(compat.VIA) else best[0]))
     else:
         r.bad("no variant works")
     return best
 
 
-def _verdict(core_ok, why, dns_ips, probes, sec, variant):
+def _via_probe(r, ips, port):
+    """Is the server alive for somebody else?  Asked through the connected VPN."""
+    st = None
+    for ip in ips[:2]:
+        st = _via_tcp(ip, port)
+        if st == "open":
+            break
+    if st is None:
+        r.info("alive? (not asked: connect to a working server first - then the report can try the address through it)")
+    elif st == "open":
+        r.ok("through the connected VPN this address ANSWERS: the server is alive, only the direct path from this network is blocked")
+    else:
+        r.bad("through the connected VPN this address does not answer either (%s): the service is down or blocks everyone" % st)
+    return st
+
+
+def _verdict(core_ok, why, dns_ips, probes, sec, variant, via_state=None):
     if core_ok:
         return "WORKS"
     if variant:
-        return "WORKS_WITH_VARIANT"
+        return "WORKS_VIA_ANOTHER_SERVER" if variant[0].startswith(compat.VIA) else "WORKS_WITH_VARIANT"
+    if via_state == "open":
+        return "BLOCKED_ON_PATH"
+    if via_state in ("refused", "timeout", "error") and not any(p["ok"] for p in probes):
+        return "SERVER_DOWN"
     if not dns_ips:
         return "DNS"
     if not probes:
@@ -518,6 +588,9 @@ def _verdict(core_ok, why, dns_ips, probes, sec, variant):
 
 
 _VERDICT_TEXT = {
+    "WORKS_VIA_ANOTHER_SERVER": "the direct path is blocked, but the server works when reached through another server",
+    "BLOCKED_ON_PATH": "the server is alive (it answers through the VPN) but this network blocks the direct path; no variant of the connection itself helps",
+    "SERVER_DOWN": "the address does not answer even through the VPN: the service is down (or blocks everyone)",
     "WORKS": "works through the core",
     "CORE_UNAVAILABLE": "port (and TLS) answer, but the core test could not run (core missing or rejected the config) - see the core line above",
     "WORKS_WITH_VARIANT": "dead with the saved settings but works with an alternative variant",
@@ -549,6 +622,7 @@ def step_servers(r, b, links, cancel):
     r.step(3, "Servers (%d checked)" % len(links))
     r.line("  Each server: config -> DNS -> direct TCP/TLS (this PC, no proxy) -> test through the real core -> variants")
     results = []
+    working_links = []
     tried_variants = 0
     for n, link in enumerate(links, 1):
         if cancel.is_set():
@@ -569,12 +643,21 @@ def step_servers(r, b, links, cancel):
             ms, why = _core(r, b, link, ob, why0)
             variant = None
             can_try = (udp or any(p["ok"] for p in probes)) and ms is None and why not in ("nocore", "prep", "core")
+            via_state = None
+            if ms is None and probes and not any(p["ok"] for p in probes) and not udp:
+                via_state = _via_probe(r, ips, info["port"])
+                can_try = via_state in ("open", None) and why not in ("nocore", "prep", "core") and bool(working_links)
             if can_try and tried_variants < MAX_VARIANT_SERVERS and not cancel.is_set():
                 tried_variants += 1
-                variant = _variants(r, b, link, info["outbound"])
-            v = _verdict(ms is not None, why, ips, probes, sec, variant)
+                variant = _variants(r, b, link, info["outbound"], working_links)
+                if not any(p["ok"] for p in probes) and variant and variant[0].startswith(compat.VIA):
+                    via_state = "open"
+            v = _verdict(ms is not None, why, ips, probes, sec, variant, via_state)
             (r.ok if v.startswith("WORKS") else r.bad)("VERDICT: %s - %s" % (v, _VERDICT_TEXT.get(v, "")))
-            results.append({"link": link, "name": info["name"], "port": str(info["port"]), "sec": sec, "net": net,
+            if ms is not None:
+                working_links.append(link)
+            results.append({"link": link, "name": info["name"], "port": str(info["port"]),
+                            "addr": "%s:%s" % (ips[0] if ips else info["host"], info["port"]), "sec": sec, "net": net,
                             "proto": info["proto"], "verdict": v, "core_ok": ms is not None, "ms": ms,
                             "direct_ok": any(p["ok"] for p in probes), "tcp_ok": any(p["ok"] or p["stage"] == "tls" for p in probes),
                             "udp": udp})
@@ -613,11 +696,15 @@ def step_summary(r, facts, results, b):
             notes.append("%d server(s): TCP opens but TLS is cut while TLS to 1.1.1.1 works: typical SNI/DPI filtering. "
                          "If the core test still passes for similar servers the 'TLS' label is only this probe." % len(tls_cut))
         timeouts = [x for x in results if x["verdict"] == "TCP_TIMEOUT"]
+        refused = [x for x in results if x["verdict"] == "PORT_CLOSED"]
         if timeouts and working:
-            ports_ok = {x["port"] for x in working}
-            bad_ports = sorted({x["port"] for x in timeouts} - ports_ok)
-            if bad_ports:
-                notes.append("TCP times out on port(s) %s while other ports work: those ports (or those server IPs) look filtered here." % ", ".join(bad_ports))
+            notes.append("No TCP answer from %s while %d other server(s) answer: those addresses look filtered on this network, "
+                         "or the servers are down. If they worked before, the block is new." %
+                         (", ".join(x["addr"] for x in timeouts[:6]), len(working)))
+        if refused and working:
+            notes.append("These endpoints refuse the connection while other servers answer: %s. Either the provider stopped "
+                         "those services or this network resets them; try the same list on another network or ask the "
+                         "provider." % ", ".join(x["addr"] for x in refused[:6]))
         if timeouts and not working and facts.get("internet", True):
             notes.append("No server answers at all although the internet works: the server IPs are probably blocked on this network (ISP), "
                          "or the whole list is dead. Compare with the same servers on another network/device.")
@@ -636,6 +723,13 @@ def step_summary(r, facts, results, b):
         if any(x["verdict"] == "REALITY_SILENT" for x in results):
             notes.append("A Reality server opens TCP but never answers TLS: if other servers of the same list work with the same "
                          "keys, that server (or its IP) is down or filtered - nothing to fix on this PC.")
+        if any(x["verdict"] == "BLOCKED_ON_PATH" for x in results):
+            notes.append("Some servers are ALIVE (they answer through the VPN) but unreachable directly: this network blocks the "
+                         "path to them. Turn on the compatibility option: Zdgate then connects to them through a working server.")
+        if any(x["verdict"] == "SERVER_DOWN" for x in results):
+            notes.append("Some addresses do not answer even through the VPN: those services are down, nothing to fix on this PC.")
+        if any(x["verdict"] == "WORKS_VIA_ANOTHER_SERVER" for x in results):
+            notes.append("A blocked server works through another server (extra hop: slower, and the helper server carries its traffic).")
         if any(x["verdict"] == "WORKS_WITH_VARIANT" for x in results):
             notes.append("Some servers need a variant (fingerprint/fragment/ALPN): turn on the compatibility option so Zdgate saves it.")
         for n in notes:

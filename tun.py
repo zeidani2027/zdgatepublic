@@ -180,7 +180,7 @@ def pin_outbound(ob):
     if wg_peer is not None:
         wg_peer["endpoint"] = "%s:%s" % (ips[0], node["port"])
     else:
-        node["address"] = ips[0]
+        node["address"] = ips[ob.get("_ip_index", 0) % len(ips)] if ob.get("_ip_index") else ips[0]
     return ob, ips
 
 
