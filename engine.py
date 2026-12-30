@@ -455,6 +455,9 @@ def http_ping_why(port, timeout=6):
         return None, "other"
 
 
+LOG_NOISE = ("failed to read http request", "connection ends", "dialing to tcp", "is dialing", "dialing tcp")
+
+
 def ping_debug(ob, timeout=8):
     """One server through a core of its own with the core's debug log on: (ms | None, reason, log lines).
     The log says what really failed (handshake, certificate, timeout, refused, DNS ...)."""
@@ -482,9 +485,11 @@ def ping_debug(ob, timeout=8):
         ms, why = http_ping_why(port, timeout)
         if ms is None:                                                  # the core logs the reason after the dial gives up
             end = time.time() + 4.0
-            while time.time() < end and not any(k in " ".join(lines[-30:]).lower()
-                                                for k in ("failed to", "refused", "reset", "deadline", "handshake",
-                                                          "no such host", "reality", "certificate")):
+            while time.time() < end and not any(
+                    any(k in ln.lower() for k in ("failed to", "refused", "reset", "deadline", "handshake", "no such host",
+                                                  "reality", "certificate", "i/o timeout", "dial tcp"))
+                    and not any(n in ln.lower() for n in LOG_NOISE)
+                    for ln in list(lines)[-40:]):
                 time.sleep(0.25)
         time.sleep(0.3)
         return ms, why, list(lines)

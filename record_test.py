@@ -23,13 +23,13 @@ b.record(L, None)
 assert b.pings[L] == -1 and b.why[L] == "timeout"
 b.why[L] = "dns"; b.record(L, None); assert b.why[L] == "dns", "a real reason is kept"
 # a remembered variant that went stale does not stop the variant search when the user connects
-b.cfg["compat"] = True; b.cfg["variants"] = {L: "mux"}; b.pings[L] = -1
+b.cfg["variants"] = {L: "mux"}; b.pings[L] = -1
 searched = []
-b.compat_search = lambda links: searched.append(list(links)) or 0
+b.compat_search = lambda links, force=False: searched.append((list(links), force)) or 0
 def boom(*a, **k): raise RuntimeError("stop here")
 b.connect_core = boom
 b._connect_thread("g1", L)
-assert searched == [[L]], searched
+assert searched == [([L], True)], searched          # the user asked for it: no resting period
 b.pings[L] = 500; searched.clear(); b._connect_thread("g1", L)
 assert searched == [], "a working server is not searched"
 print("record ok")

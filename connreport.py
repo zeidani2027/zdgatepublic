@@ -202,7 +202,7 @@ def step_system(r, b, app_version):
         r.info("tun2socks: %s | wintun.dll: %s" % (t2s or "not found", dll or "not found"))
     except Exception:                                                   # noqa: BLE001
         pass
-    keep = ("mode", "tun", "tun_auto", "fast_dns", "compat", "bypass_ir", "socks_port", "http_port", "share_on",
+    keep = ("mode", "tun", "tun_auto", "fast_dns", "bypass_ir", "socks_port", "http_port", "share_on",
             "share_same", "share_engine", "auto_switch")
     r.info("settings: " + ", ".join("%s=%s" % (k, b.cfg[k]) for k in keep if k in b.cfg))
     tun_up = bool(getattr(getattr(b, "tun", None), "up_ok", False))
@@ -338,6 +338,9 @@ def _dns_channels(r, host, facts=None):
         (r.ok if ips else r.info)("DNS channel %-46s %s" % (name, ("%s (%d ms)" % (", ".join(ips[:2]), ms)) if ips else "- " + err))
     if facts is not None:
         facts["dns_channels"] = len(good)
+    if dnsfast.PROXY_PORT and len(good) <= max(1, len(res) // 10) and not any(x[0].startswith("vpn") for x in good):
+        r.warn("almost every DNS channel times out, including the one THROUGH the connected VPN: the connection you are on is "
+               "barely carrying traffic right now. Results below are from a degraded line.")
     if not good:
         r.bad("no DNS channel works for %s: DoH, plain DNS and the VPN are all blocked or offline" % host)
     elif not any(x[0].startswith(("doh", "vpn")) for x in good):
@@ -442,7 +445,8 @@ def _core_log(r, lines):
     seen, shown = set(), 0
     for ln in lines:
         low = ln.lower()
-        if any(k in low for k in _LOG_KEYS) and not any(k.lower() in low for k in _LOG_SKIP):
+        if any(k in low for k in _LOG_KEYS) and not any(k.lower() in low for k in _LOG_SKIP) \
+                and not any(n in low for n in ("failed to read http request", "connection ends")):
             txt = scrub(re.sub(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(\.\d+)? ", "", ln))[:230]
             if txt in seen:
                 continue
@@ -487,13 +491,24 @@ def _core(r, b, link, ob, why0):
     meaning = {"timeout": "no answer within 8 s (blocked or dead)", "reset": "the core was cut off by the server or the network",
                "http": "the proxy connection was refused", "other": "failed"}.get(why, why)
     r.bad("core test FAILED in %.1f s: %s" % (time.time() - t, meaning))
+    if why == "timeout":                                                # no answer in 8 s: dead, or only slow?
+        try:
+            ms2, why2, lines2 = engine.ping_debug(ob, 22)
+        except engine.CoreError:
+            ms2, lines2 = None, lines
+        if ms2 is not None and ms2 >= 0:
+            r.warn("...but it DOES answer when given 22 s (%d ms): this server is only slow / lossy on this line, not dead" % ms2)
+            return ms2, "slow"
+        lines = lines2 or lines
+        r.info("still no answer after 22 s")
     _core_log(r, lines)
     return None, why
 
 
 def _run_variants(r, vs, timeout, label):
+    """-> (best, ok, total).  best = the simplest working method that is not much slower than the fastest one."""
     if not vs:
-        return None
+        return None, 0, 0
     r.info("trying %d %s" % (len(vs), label))
     obs = compat.prepare_many([v[1] for v in vs])
     res = [None] * len(vs)
@@ -504,28 +519,36 @@ def _run_variants(r, vs, timeout, label):
         engine.ping_many(obs, cb, timeout=timeout, chunk=len(vs), cores=1, workers=len(vs))
     except engine.CoreError as e:
         r.warn("variants could not run: %s" % scrub(e)[:160])
-        return None
-    best = None
+        return None, 0, len(vs)
+    works = []
     for (name, _o), ms in zip(vs, res):
         if ms is not None and ms >= 0:
             r.ok("variant %-16s works: %d ms" % (name[:60], ms))
-            if best is None or ms < best[1]:
-                best = (name, ms)
+            works.append((name, ms))
         else:
             r.info("variant %-16s fails" % name[:60])
-    return best
+    if not works:
+        return None, 0, len(vs)
+    fastest = min(ms for _n, ms in works)
+    best = next((n, ms) for n, ms in works if ms <= fastest * 1.3 + 200)        # vs is ordered simplest first
+    return best, len(works), len(vs)
 
 
 def _variants(r, b, link, ob, via_links=()):
     """Try ways to reach the same server: usual variants, then the long tail and other addresses, then through a
-    server that works.  Returns (name, ms) of the fastest that answers, or None."""
-    best = _run_variants(r, compat.variants(ob)[:9], 6, "alternative ways to connect (fingerprint, fragment, ALPN, SNI, mux ...)")
+    server that works.  Returns (name, ms) of the method, ("plain-slow", ms) when the server works with almost any
+    method (it is only slow), or None."""
+    best, ok, tot = _run_variants(r, compat.variants(ob)[:9], 6, "alternative ways to connect (fingerprint, fragment, ALPN, SNI, mux ...)")
     if not best:
         more = compat.variants(ob, True)[len(compat.variants(ob)):]
         host = compat._addr(ob)
         if host and not _is_ip(host):
             more += compat.ip_variants(ob, len(dnsfast.resolve(host)))
-        best = _run_variants(r, more[:30], 7, "more ways (other fingerprints, fragment sizes, TLS 1.2, other addresses)")
+        best, ok, tot = _run_variants(r, more[:30], 7, "more ways (other fingerprints, fragment sizes, TLS 1.2, other addresses)")
+    if best and tot >= 3 and ok >= 3 and ok / float(tot) >= 0.4:
+        r.warn("%d of %d methods work: this server accepts almost any method, so no special method is needed - it is only "
+               "slow / lossy on this line (a method that wins here is noise)" % (ok, tot))
+        return ("plain-slow", best[1])
     if not best:
         vs = []
         for w in via_links:
@@ -533,9 +556,17 @@ def _variants(r, b, link, ob, via_links=()):
                 vs.append((compat.VIA + w, compat.via_variant(ob, b.plain_ob(w))))
             if len(vs) >= 2:
                 break
-        best = _run_variants(r, [(n, o) for n, o in vs], 9, "way(s) through a server that works")
+        best, _ok, _tot = _run_variants(r, [(n, o) for n, o in vs], 9, "way(s) through a server that works")
         if best:
             r.ok("-> this server is alive: only the direct path from this network is blocked; it works THROUGH another server")
+        elif vs:
+            try:                                                        # why does the chained attempt fail?
+                vob = compat.prepare_many([vs[0][1]])[0]
+                _ms, _why, lines = engine.ping_debug(vob, 12)
+                r.info("the first chained attempt, in the core's own words:")
+                _core_log(r, lines)
+            except Exception as e:                                      # noqa: BLE001
+                r.info("could not capture the chained attempt: %s" % _err(e))
     if best:
         r.ok("-> this server works with '%s': Zdgate can remember it" % (
             "via " + b.get_info(best[0][len(compat.VIA):])["name"] if best[0].startswith(compat.VIA) else best[0]))
@@ -563,6 +594,8 @@ def _via_probe(r, ips, port):
 def _verdict(core_ok, why, dns_ips, probes, sec, variant, via_state=None):
     if core_ok:
         return "WORKS"
+    if variant and variant[0] == "plain-slow":
+        return "SLOW_BUT_ALIVE"
     if variant:
         return "WORKS_VIA_ANOTHER_SERVER" if variant[0].startswith(compat.VIA) else "WORKS_WITH_VARIANT"
     if via_state == "open":
@@ -588,6 +621,7 @@ def _verdict(core_ok, why, dns_ips, probes, sec, variant, via_state=None):
 
 
 _VERDICT_TEXT = {
+    "SLOW_BUT_ALIVE": "works with almost any method but slowly: the line is slow or lossy, the server is not dead",
     "WORKS_VIA_ANOTHER_SERVER": "the direct path is blocked, but the server works when reached through another server",
     "BLOCKED_ON_PATH": "the server is alive (it answers through the VPN) but this network blocks the direct path; no variant of the connection itself helps",
     "SERVER_DOWN": "the address does not answer even through the VPN: the service is down (or blocks everyone)",
@@ -653,13 +687,14 @@ def step_servers(r, b, links, cancel):
                 if not any(p["ok"] for p in probes) and variant and variant[0].startswith(compat.VIA):
                     via_state = "open"
             v = _verdict(ms is not None, why, ips, probes, sec, variant, via_state)
-            (r.ok if v.startswith("WORKS") else r.bad)("VERDICT: %s - %s" % (v, _VERDICT_TEXT.get(v, "")))
+            note = " (only with a 22 s limit)" if why == "slow" else ""
+            (r.ok if v.startswith("WORKS") or v == "SLOW_BUT_ALIVE" else r.bad)("VERDICT: %s - %s%s" % (v, _VERDICT_TEXT.get(v, ""), note))
             if ms is not None:
                 working_links.append(link)
             results.append({"link": link, "name": info["name"], "port": str(info["port"]),
                             "addr": "%s:%s" % (ips[0] if ips else info["host"], info["port"]), "sec": sec, "net": net,
                             "proto": info["proto"], "verdict": v, "core_ok": ms is not None, "ms": ms,
-                            "direct_ok": any(p["ok"] for p in probes), "tcp_ok": any(p["ok"] or p["stage"] == "tls" for p in probes),
+                            "direct_ok": any(p["ok"] for p in probes), "slow": why == "slow" or v == "SLOW_BUT_ALIVE", "tcp_ok": any(p["ok"] or p["stage"] == "tls" for p in probes),
                             "udp": udp})
         except Exception as e:                                          # noqa: BLE001
             r.bad("the check itself failed: %s" % _err(e))
@@ -667,6 +702,24 @@ def step_servers(r, b, links, cancel):
 
 
 # ---------------------------------------------------------------- step 4
+def step_snapshots(r, b):
+    """The snapshots Zdgate took by itself when the connection was lost (what it looked like at that moment)."""
+    snaps = list(getattr(b, "snapshots", []))[-3:]
+    if not snaps:
+        try:
+            with open(os.path.join(engine.DATA_DIR, "failure-snapshots.txt"), encoding="utf-8", errors="replace") as f:
+                snaps = [x.strip() for x in f.read().split("\n\n") if x.strip()][-3:]
+        except OSError:
+            snaps = []
+    r.step("4c", "Connection losses Zdgate saw by itself (%d shown)" % len(snaps))
+    if not snaps:
+        r.line("  (none recorded yet: when the live probe misses twice, Zdgate saves a snapshot and re-dials the server)")
+    for s in snaps:
+        for ln in s.splitlines():
+            r.line("  " + scrub(ln)[:230])
+        r.line("")
+
+
 def step_summary(r, facts, results, b):
     r.step(4, "Summary and what it points to")
     if not results:
@@ -710,6 +763,9 @@ def step_summary(r, facts, results, b):
                          "or the whole list is dead. Compare with the same servers on another network/device.")
         if any(x["verdict"] == "REACHABLE_BUT_PROTOCOL_FAILS" for x in results):
             notes.append("Some servers accept TCP/TLS but carry no traffic: check key, UUID, SNI, Reality public key / short id, flow, path and transport with the provider.")
+        if any(x.get("slow") for x in results):
+            notes.append("%d server(s) answer only slowly (some only with a 22 s limit) - they are alive. The line itself is the "
+                         "problem; do not delete these servers." % sum(1 for x in results if x.get("slow")))
         mss = sorted(x["ms"] for x in working if x.get("ms"))
         slowones = [x for x in working if x.get("ms") and x["ms"] > 3500]
         if (mss and mss[len(mss) // 2] > 1800) or len(slowones) >= 2:
@@ -725,13 +781,13 @@ def step_summary(r, facts, results, b):
                          "keys, that server (or its IP) is down or filtered - nothing to fix on this PC.")
         if any(x["verdict"] == "BLOCKED_ON_PATH" for x in results):
             notes.append("Some servers are ALIVE (they answer through the VPN) but unreachable directly: this network blocks the "
-                         "path to them. Turn on the compatibility option: Zdgate then connects to them through a working server.")
+                         "path to them. When you test the group or connect, Zdgate tries them through a working server by itself.")
         if any(x["verdict"] == "SERVER_DOWN" for x in results):
             notes.append("Some addresses do not answer even through the VPN: those services are down, nothing to fix on this PC.")
         if any(x["verdict"] == "WORKS_VIA_ANOTHER_SERVER" for x in results):
             notes.append("A blocked server works through another server (extra hop: slower, and the helper server carries its traffic).")
         if any(x["verdict"] == "WORKS_WITH_VARIANT" for x in results):
-            notes.append("Some servers need a variant (fingerprint/fragment/ALPN): turn on the compatibility option so Zdgate saves it.")
+            notes.append("Some servers need a variant (fingerprint/fragment/ALPN): Zdgate finds and saves it by itself when you test the group or connect.")
         for n in notes:
             r.warn(n)
         if not notes:
@@ -749,6 +805,7 @@ def step_summary(r, facts, results, b):
                 r.line("    " + scrub(ln)[:220])
     except OSError:
         pass
+    step_snapshots(r, b)
     r.line("")
     r.line("=== END OF REPORT (%d s) | OK=%d WARN=%d FAIL=%d" % (int(time.time() - r.t0), r.counts["OK"], r.counts["WARN"], r.counts["FAIL"]))
 

@@ -22,7 +22,7 @@ import dnsfast
 import sbcore
 import tun as tunmod
 import sharing
-from engine import (DATA_DIR, IS_WIN, Core, CoreError, api_add_outbound, api_override, api_stats,
+from engine import (ping_debug, DATA_DIR, IS_WIN, Core, CoreError, api_add_outbound, api_override, api_stats,
                     api_remove_outbound, build_run_config, free_ports, http_ping, http_speed, ping_many, diagnose,
                     speed_many, warm_core,
                     set_system_proxy)
@@ -34,7 +34,7 @@ DEFAULTS = {"groups": [], "selected": {"gid": "", "link": ""}, "mode": "system",
             "socks_port": 10808, "http_port": 10809, "auto_switch": True,
             "interval": 10, "fail_limit": 2, "gain_pct": 25, "switch_mode": "stable", "bypass_ir": True,
             "theme": "light", "lang": "en", "close_to_tray": True, "tun": False,
-            "watch_clipboard": True, "compat": True, "variants": {}, "kill_switch": True,
+            "watch_clipboard": True, "variants": {}, "kill_switch": True,
             "fast_dns": True, "slow_kbps": 120, "share_on": False, "share_in": "", "share_out": "",
             "share_ssid": "", "share_pass": "", "share_band": "auto", "share_all": False, "tun_auto": False, "share_dns": False, "share_same": False, "share_src": "tunnel", "share_engine": "auto", "usage": {}, "proxy_dirty": False, "onboarded": False}
 SUB_INTERVALS = [0, 60, 300, 1800, 3600, 21600, 86400]      # seconds, 0 = manual
@@ -151,6 +151,9 @@ class Backend:
         self._usage_dirty = False
         self.active_tag, self.rot, self.better, self.last_switch = "srv-0", 0, (None, 0), 0.0
         self.better_since, self._weak_n = (None, 0.0), 0
+        self._revive_next, self._via_next, self._simplified = {}, {}, {}   # back-off of the revival search, last simplification
+        self._redial_at, self._lost_at = 0.0, 0.0
+        self.snapshots = collections.deque(maxlen=20)       # what the app saw when the connection was lost
         self.switch_log = collections.deque(maxlen=12)       # times of switches that were not forced by a dead server
         self.test_prog = {}                # group id / "_all" -> [done, total]
         self.checked = set()               # (gid, link) ticked for deletion
@@ -779,11 +782,15 @@ class Backend:
             self.say("t_error", err=str(e))
         g = self.find_group(gid) if gid else None
         oks = sorted(self.pings[l] for l in valid if self.pings.get(l, -1) >= 0)
-        slow = len(oks) >= 3 and oks[len(oks) // 2] > 1500              # the servers that did answer are slow: a lossy line
+        slow = (len(oks) >= 3 and oks[len(oks) // 2] > 1500) or (len(valid) >= 5 and len(oks) < 0.4 * len(valid))   # a lossy line
         try:
             self.heal_dead(valid, slow=slow)
         except Exception as e:                                  # noqa: BLE001
             self.full_log.append("heal error: %r" % (e,))
+        try:
+            self.simplify_variants(valid)
+        except Exception as e:                                  # noqa: BLE001
+            self.full_log.append("simplify error: %r" % (e,))
         if any(self.why.get(l) == "nocore" for l in valid) and not getattr(self, "_warned_sb", False):
             self._warned_sb = True
             self.event("e_no_singbox", "warn")
@@ -827,7 +834,7 @@ class Backend:
                 self.why[dead[idx[i]]] = w
         if idx:
             try:
-                ping_many([obs[i] for i in idx], cb, timeout=10 if slow else 7, chunk=20, cores=2,
+                ping_many([obs[i] for i in idx], cb, timeout=12 if slow else 7, chunk=20, cores=2,
                           workers=4 if slow else 6, why_cb=why_cb)
             except CoreError:
                 pass
@@ -853,10 +860,10 @@ class Backend:
                     self.why[l] = "open_bad"
                 else:
                     self.why[l] = r
-        if reach and self.cfg.get("compat"):
+        if reach:
             self.compat_search(reach)
         silent = [l for l in dead if self.pings.get(l, 0) < 0 and self.why.get(l) in ("closed", "tcp_timeout", "no_route", "reset")]
-        if silent and self.cfg.get("compat"):
+        if silent:
             self.via_search(silent)
         left = sum(1 for l in dead if self.pings.get(l, 0) < 0)
         fixed = before - left
@@ -864,24 +871,83 @@ class Backend:
         self.save()
         self.notify("list")
 
+    def _tun_pin(self, obs):
+        """With TUN up, test outbounds must reach their servers outside the tunnel (as the list test does)."""
+        if not self.tun.up_ok:
+            return list(obs)
+        out = []
+        for ob in obs:
+            if ob is not None:
+                try:
+                    ob, ips = self._pin(ob)
+                    self.tun.add_routes(ips)
+                except CoreError:
+                    ob = None
+            out.append(ob)
+        return out
+
     def _try_variants(self, jobs, timeout=5):
         """jobs = [(link, name, outbound)] -> {link: (name, ms)}: the fastest variant that answers, per link."""
+        self._slow_alive = {}
         if not jobs:
             return {}
-        obs = compat.prepare_many([j[2] for j in jobs])
+        obs = self._tun_pin(compat.prepare_many([j[2] for j in jobs]))
+        idx = [i for i, o in enumerate(obs) if o is not None]
         res = [None] * len(jobs)
 
         def cb(i, ms):
-            res[i] = ms
+            res[idx[i]] = ms
         try:
-            ping_many(obs, cb, timeout=timeout, cores=3, workers=40)
+            ping_many([obs[i] for i in idx], cb, timeout=timeout, cores=3, workers=40)
         except CoreError:
             return {}
-        best = {}
+        best, slow = {}, {}
+        per = {}
         for (l, name, _o), ms in zip(jobs, res):
-            if ms is not None and ms >= 0 and (l not in best or ms < best[l][1]):
-                best[l] = (name, ms)
+            e = per.setdefault(l, [0, []])
+            e[0] += 1
+            if ms is not None and ms >= 0:
+                e[1].append((name, ms))                 # jobs are ordered simplest first
+        for l, (tested, works) in per.items():
+            if not works:
+                continue
+            if tested >= 3 and len(works) >= 3 and len(works) / float(tested) >= 0.4:
+                ms_sorted = sorted(m for _n, m in works)
+                slow[l] = ms_sorted[len(ms_sorted) // 2]    # accepts almost any method: only slow, no method needed
+                continue
+            fastest = min(m for _n, m in works)
+            best[l] = next((n, m) for n, m in works if m <= fastest * 1.3 + 200)
+        self._slow_alive = slow
         return best
+
+    @staticmethod
+    def _due(back_off, links, force):
+        """Links whose revival search is not resting (it rests 30 min after a failure, doubling up to 6 h)."""
+        if force:
+            return list(links)
+        now = time.time()
+        return [l for l in links if back_off.get(l, (0, 0))[0] <= now]
+
+    @staticmethod
+    def _rest(back_off, links, best):
+        now = time.time()
+        for l in links:
+            if l in best:
+                back_off.pop(l, None)
+            else:
+                step = back_off.get(l, (0, 0))[1] + 1
+                back_off[l] = (now + min(21600, 1800 * 2 ** (step - 1)), step)
+
+    def _mark_slow_alive(self):
+        """Servers that work with almost any method are not dead, only slow on this line: keep them listed as alive."""
+        for l, ms in getattr(self, "_slow_alive", {}).items():
+            self.pings[l] = ms
+            self.why[l] = "ok"
+            self._revive_next.pop(l, None)
+            self.event("e_slow_alive", "info", name=self.get_info(l)["name"], ms="%d ms" % ms)
+        if getattr(self, "_slow_alive", None):
+            self._slow_alive = {}
+            self.notify("list")
 
     def _remember_variants(self, best):
         for l, (name, ms) in best.items():
@@ -899,16 +965,18 @@ class Backend:
             self.save()
             self.notify("list")
 
-    def compat_search(self, links):
+    def compat_search(self, links, force=False):
         """Try alternative connection variants for servers that do not answer; remember what works.
         Tier 1: the usual variants.  Tier 2 (only servers still silent): the long tail - more browser fingerprints,
-        other TLS fragment sizes, TLS 1.2, Go's own TLS, and the host's other addresses."""
-        if not self.cfg.get("compat"):
+        other TLS fragment sizes, TLS 1.2, Go's own TLS, and the host's other addresses.
+        A server that nothing revived rests (30 min, doubling to 6 h) unless the user asks for it (force)."""
+        links = [l for l in self._due(self._revive_next, [x for x in links[:30] if self.is_real(x)], force)]
+        if not links:
             return 0
-        links = [l for l in links[:30] if self.is_real(l)]
         jobs = [(l, name, vo) for l in links for name, vo in compat.variants(self.get_info(l)["outbound"])[:9]]
         best = self._try_variants(jobs)
-        rest = [l for l in links if l not in best][:8]
+        slow = dict(getattr(self, "_slow_alive", {}))
+        rest = [l for l in links if l not in best and l not in slow][:8]
         jobs2 = []
         for l in rest:
             ob = self.get_info(l)["outbound"]
@@ -917,19 +985,22 @@ class Backend:
             if host and not _is_ip_literal(host):
                 jobs2 += [(l, name, vo) for name, vo in compat.ip_variants(ob, len(dnsfast.resolve(host)))]
         best.update(self._try_variants(jobs2, timeout=6))
+        slow.update(getattr(self, "_slow_alive", {}))
+        self._slow_alive = slow
+        self._rest(self._revive_next, links, dict(best, **{l: 1 for l in slow}))
         self._remember_variants(best)
-        return len(best)
+        self._mark_slow_alive()
+        return len(best) + len(slow)
 
-    def via_search(self, links):
+    def via_search(self, links, force=False):
         """Servers whose own address gets no answer from here (refused / silent): try reaching them THROUGH a server
         that works.  If that works the server is alive and only the path from this network is blocked."""
-        if not self.cfg.get("compat"):
-            return 0
         alive = sorted((ms, l) for l, ms in self.pings.items() if ms is not None and ms >= 0 and self.is_real(l))
         if not alive:
             return 0
+        links = self._due(self._via_next, [x for x in links if self.is_real(x)][:6], force)
         jobs = []
-        for l in [x for x in links if self.is_real(x)][:6]:
+        for l in links:
             tgt = self.get_info(l)["outbound"]
             used = 0
             for _ms, w in alive[:8]:
@@ -940,8 +1011,51 @@ class Backend:
                 if used >= 2:
                     break
         best = self._try_variants(jobs, timeout=8)
+        self._rest(self._via_next, links, best)
         self._remember_variants(best)
         return len(best)
+
+    def simplify_variants(self, links, limit=12):
+        """A remembered extra method (fragments, another fingerprint, "via another server") is a cost: slower, more
+        load, more to go wrong.  Now and then try the plain connection again; when it works as well, drop the method.
+        Via-methods are re-checked every 30 minutes, the others every 6 hours."""
+        now = time.time()
+        variants = self.cfg.get("variants", {})
+        due = []
+        for l in links:
+            name = variants.get(l)
+            if not name or not self.is_real(l) or self.pings.get(l, -1) < 0:
+                continue
+            if now - self._simplified.get(l, 0) >= (1800 if name.startswith(compat.VIA) else 21600):
+                due.append(l)
+        due = due[:limit]
+        if not due:
+            return 0
+        for l in due:
+            self._simplified[l] = now
+        obs = self._tun_pin(compat.prepare_many([self.get_info(l)["outbound"] for l in due],
+                                                dns=bool(self.cfg.get("fast_dns", True))))
+        idx = [i for i, o in enumerate(obs) if o is not None]
+        res = [None] * len(due)
+
+        def cb(i, ms):
+            res[idx[i]] = ms
+        try:
+            ping_many([obs[i] for i in idx], cb, timeout=6, cores=2, workers=12)
+        except CoreError:
+            return 0
+        dropped = 0
+        for l, ms in zip(due, res):
+            cur = self.pings.get(l, -1)
+            if ms is not None and ms >= 0 and (cur < 0 or ms <= cur * 1.3 + 100):      # as good as with the extra method
+                variants.pop(l, None)
+                self.pings[l] = ms
+                self.event("e_compat_plain", "ok", name=self.get_info(l)["name"])
+                dropped += 1
+        if dropped:
+            self.save()
+            self.notify("list")
+        return dropped
 
     def diagnose_link(self, link):
         """Explain why a server does not answer: checks DNS, TCP and TLS directly (outside the proxy)."""
@@ -1268,8 +1382,8 @@ class Backend:
 
     def _connect_thread(self, gid, link):
         try:
-            if self.cfg.get("compat") and self.pings.get(link, 0) < 0:
-                self.compat_search([link])                      # also when a remembered variant exists: it may have gone stale
+            if self.pings.get(link, 0) < 0:                     # also when a remembered variant exists: it may have gone stale
+                self.compat_search([link], force=True)
             info = self.connect_core(gid, link)
         except tunmod.NeedAdmin:
             self._set_state("off")
@@ -1349,11 +1463,12 @@ class Backend:
         return tunmod.relaunch_as_admin(("--autoconnect",))
 
     # ------------------------------------------------------------------ smart pilot
-    def _add_to_pool(self, link):
-        """Make `link` available as an outbound of the running core (no traffic yet). -> tag or None."""
+    def _add_to_pool(self, link, fresh=False):
+        """Make `link` available as an outbound of the running core (no traffic yet). -> tag or None.
+        fresh=True always makes a NEW outbound (new connections, new source ports) even if the link is loaded."""
         info = self.get_info(link)
         with self.lock:
-            tag = next((t for t, l in self.pool.items() if l == link), None)
+            tag = None if fresh else next((t for t, l in reversed(list(self.pool.items())) if l == link), None)   # the newest
             if tag is not None:
                 return tag
             ob = self.ob_for(link)
@@ -1396,7 +1511,7 @@ class Backend:
             if tag and tag != self.active_tag:
                 self.retired.append((tag, time.time()))
 
-    def hot_switch(self, gid, link, why, detail=""):
+    def hot_switch(self, gid, link, why, detail="", fresh=False):
         """Move new connections to another server instantly, without restarting the core."""
         info = self.get_info(link)
         if not info or not self.hot or self.state != "on":
@@ -1405,7 +1520,7 @@ class Backend:
         self.notify("hero")
         try:
             with self.lock:
-                tag = self._add_to_pool(link)
+                tag = self._add_to_pool(link, fresh)
                 if tag is None:
                     return False
                 prev_tag, prev = self.active_tag, self.conn
@@ -1518,7 +1633,140 @@ class Backend:
             self.notify("hero")
             if fails >= 2:
                 fails = 0
-                self.fast_failover()
+                self.on_connection_lost()
+
+    def on_connection_lost(self):
+        """The live probe missed twice.  1) record what the situation looks like (in the background), 2) re-dial the SAME
+        server with brand-new connections - what a manual disconnect / connect does and what often revives a connection
+        that a network device has cut, 3) only if that does not help, fail over to another server."""
+        now = time.time()
+        self._lost_at = now
+        self.snapshot_async("the live probe missed twice")
+        if not (self.cfg["auto_switch"] and self.hot and self.conn):
+            return
+        gid, cur = self.conn
+        if now - self._redial_at > 90:                           # one re-dial per 90 s: do not loop on a dead line
+            self._redial_at = now
+            if self.hot_switch(gid, cur, "w_redial", "same server, new connections", fresh=True):
+                self.event("e_redial_ok", "ok", name=self.get_info(cur)["name"])
+                return
+            self.event("e_redial_failed", "warn", name=self.get_info(cur)["name"])
+        self.fast_failover()
+
+    # ------------------------------------------------------------------ snapshot of a lost connection
+    def snapshot_async(self, trigger):
+        if getattr(self, "_snap_busy", False) or time.time() - getattr(self, "_snap_at", 0) < 30:
+            return
+        self._snap_busy, self._snap_at = True, time.time()
+
+        def work():
+            try:
+                text = self.take_snapshot(trigger)
+                self.snapshots.append(text)
+                try:
+                    with open(os.path.join(DATA_DIR, "failure-snapshots.txt"), "a", encoding="utf-8") as f:
+                        f.write(text + "\n\n")
+                except OSError:
+                    pass
+                self.event("e_snapshot", "info")
+            except Exception as e:                                # noqa: BLE001
+                self.log("snapshot: %r" % (e,))
+            finally:
+                self._snap_busy = False
+        threading.Thread(target=work, daemon=True).start()
+
+    def take_snapshot(self, trigger):
+        """What the situation looks like right now, in plain lines (no secrets): the connected server reached directly,
+        a brand-new connection through a test core, a few other servers, the gateway, session age and volume."""
+        import connreport
+        lines = ["=== Connection lost | %s | %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), trigger)]
+        if not self.conn or self.state != "on":
+            return "\n".join(lines + ["  (no connection)"])
+        gid, cur = self.conn
+        info = self.get_info(cur)
+        ob = info["outbound"]
+        ss = ob.get("streamSettings") or {}
+        host = compat._addr(ob)
+        up = time.time() - getattr(self, "t0", time.time())
+        lines.append("  server: %s | %s %s/%s | %s:%s | variant=%s" % (
+            connreport.scrub(info["name"])[:50], info["proto"], ss.get("network", "tcp"), ss.get("security", "none"), host,
+            info["port"], self.cfg.get("variants", {}).get(cur, "-")[:40]))
+        lines.append("  session: up %d s | down %.1f MB | up %.1f MB | TUN=%s mode=%s" % (
+            up, self.vpn_down / 1048576.0, self.vpn_up / 1048576.0, self.tun.up_ok, self.cfg.get("mode")))
+        # 1) the connected server, reached directly (its route is outside the tunnel)
+        ips = [host] if _is_ip_literal(host) else dnsfast.resolve(host)
+        tls = ss.get("security") in ("tls", "reality")
+        tlsd = ss.get("tlsSettings") or ss.get("realitySettings") or {}
+        direct = []
+        for ip in ips[:2]:
+            d = connreport.probe_detail(ip, info["port"], tlsd.get("serverName") or (None if _is_ip_literal(host) else host),
+                                        tls, 4, tlsd.get("alpn") or None)
+            direct.append(d)
+            lines.append("  direct %s:%s -> %s" % (ip, info["port"], (
+                "TCP %d ms%s" % (d["tcp_ms"], " + TLS %d ms" % d["tls_ms"] if d.get("tls_ms") else "")) if d["ok"] else
+                "%s at %s (%s)" % (d["reason"], d["stage"], d.get("err", "")[:90])))
+        # 2) a brand-new connection to the same server through a test core: flow cut or address blocked?
+        try:
+            obs = self._prep_outbounds([cur])
+            fresh = obs[0] if obs else None
+            if fresh is None:
+                lines.append("  new connection test: skipped (config not ready)")
+            else:
+                ms, why, log = ping_debug(fresh, 8)
+                lines.append("  new connection through a test core: %s" % (("%d ms" % ms) if ms is not None else "FAILED (%s)" % why))
+                if ms is None:
+                    seen = set()
+                    for ln in log:
+                        low = ln.lower()
+                        if any(k in low for k in ("failed to", "refus", "timeout", "reset", "handshake", "certificate")) \
+                                and not any(n in low for n in ("failed to read http request", "connection ends")):
+                            txt = connreport.scrub(ln)[:200]
+                            if txt not in seen and len(seen) < 4:
+                                seen.add(txt)
+                                lines.append("    core said: " + txt)
+        except Exception as e:                                    # noqa: BLE001
+            lines.append("  new connection test: could not run (%s)" % str(e)[:80])
+        # 3) the main connection itself, once more
+        live = http_ping(self.ports()[1], 4)
+        lines.append("  main connection now: %s" % (("%d ms" % live) if live is not None else "no answer"))
+        # 4) a few other servers (their routes are pinned outside the tunnel first)
+        g = self.find_group(gid)
+        others = [l for l in (g["links"] if g else []) if l != cur and self.is_real(l)
+                  and compat._addr(self.get_info(l)["outbound"]) != host][:3]
+        for l in others:
+            oi = self.get_info(l)
+            oh = compat._addr(oi["outbound"])
+            oips = [oh] if _is_ip_literal(oh) else dnsfast.resolve(oh)
+            if not oips:
+                continue
+            if self.tun.up_ok:
+                try:
+                    self.tun.add_routes(oips[:1])
+                except CoreError:
+                    pass
+            d = connreport.probe_detail(oips[0], oi["port"], None, False, 3)
+            lines.append("  other server %s:%s -> %s" % (oips[0], oi["port"], "TCP %d ms" % d["tcp_ms"] if d["ok"] else d["reason"]))
+        # 5) the local gateway (is the link to the router / phone alive?)
+        gw = getattr(self.tun, "gw", None)
+        if gw and IS_WIN:
+            try:
+                import subprocess
+                out = subprocess.run(["ping", "-n", "1", "-w", "1500", gw], capture_output=True, timeout=6,
+                                     stdin=subprocess.DEVNULL, creationflags=0x08000000).stdout.decode("oem", "replace")
+                lines.append("  gateway %s: %s" % (gw, "answers" if "TTL=" in out else "no answer"))
+            except Exception:                                     # noqa: BLE001
+                pass
+        # 6) reading
+        d0 = direct[0] if direct else None
+        if d0 and not d0["ok"] and d0["stage"] == "tcp":
+            lines.append("  reading: the server's address does not answer directly (%s): this network blocks it or the server is down" % d0["reason"])
+        elif live is not None:
+            lines.append("  reading: the main connection answers again; it was a short outage")
+        elif lines and any("new connection through a test core: " in x and "ms" in x for x in lines):
+            lines.append("  reading: a NEW connection works while the main one did not: the old connections were cut (a re-dial fixes it)")
+        else:
+            lines.append("  reading: new connections fail too although the address is reachable: the traffic itself is being cut (DPI / throttling)")
+        return "\n".join(lines)
 
     def fast_failover(self):
         if not (self.cfg["auto_switch"] and self.hot and self.conn):

@@ -7,13 +7,21 @@ import json, socket, sys
 cfg = json.load(open(sys.argv[3]))
 port = cfg["inbounds"][0]["port"]
 addr = json.dumps(cfg["outbounds"])
-mode = "fail" if "failhost" in addr else "ok"
+mode = "late" if "latefail" in addr else "fail" if "failhost" in addr else "ok"
 print("2026/12/21 13:00:00.000000 [Info] infra/conf/serial: Reading config", flush=True)
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", port)); s.listen(5)
 print("2026/12/21 13:00:00.100000 [Warning] core: Xray started", flush=True)
 while True:
     c, _ = s.accept()
     c.recv(4096)
+    if mode == "late":
+        print("2026/12/21 13:00:01.000000 [Info] app/proxyman/inbound: connection ends > proxy/http: failed to read http request > EOF", flush=True)
+        import threading, time
+        def later():
+            time.sleep(1.5)
+            print("2026/12/21 13:00:02.500000 [Info] transport/internet/tcp: failed to dial > dial tcp 1.2.3.4:443: i/o timeout", flush=True)
+        threading.Thread(target=later).start()
+        c.close(); continue
     if mode == "ok":
         c.sendall(b"HTTP/1.1 204 No Content\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n")
     else:
@@ -37,6 +45,15 @@ ms, why, lines = engine.ping_debug(ob("failhost.example"), 5)
 assert ms is None and why in ("http", "reset", "other"), why
 assert any("x509" in l for l in lines)
 assert not os.path.exists(os.path.join(engine.DATA_DIR, "run-dbg.json")), "the config with credentials is removed"
+
+# the real reason is awaited, not just the generic "connection ends" line that comes first
+ms, why, late_lines = engine.ping_debug(ob("latefail.example"), 5)
+assert ms is None and any("i/o timeout" in l for l in late_lines), late_lines
+class Rr:
+    def __init__(self): self.l = []
+    def line(self, s): self.l.append(s)
+rr = Rr(); connreport._core_log(rr, late_lines)
+assert len(rr.l) == 1 and "i/o timeout" in rr.l[0] and "failed to read http request" not in rr.l[0], rr.l
 
 # the report: a failing server shows what the core said, without secrets and without duplicates
 b = Backend()
