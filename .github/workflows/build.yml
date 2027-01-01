@@ -9,6 +9,16 @@ on:
 permissions:
   contents: write
 
+# Third-party cores are pinned: a new upstream release must never change a build by itself.
+# To upgrade, change the version AND its SHA-256, then run the tests.
+env:
+  XRAY_VERSION: "v26.12.31"
+  XRAY_SHA256: "541f954e95784443e84a0fe5fd09d636d139e155273b095cd810adc008bcd4b3"
+  SINGBOX_VERSION: "1.14.13"
+  SINGBOX_SHA256: "1f26cda2c91e9b295ca9d19d593bfa31cc42265638c36df7c0d24400d22eab11"
+  TUN2SOCKS_VERSION: "v2.7.0"
+  TUN2SOCKS_SHA256: "c5d46e9452f6c9cc7c15ab9158d6d6a0169ceecd6bca019ce476b49337d2be43"
+
 jobs:
   build:
     runs-on: windows-latest
@@ -30,8 +40,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir core
-          gh release download --repo XTLS/Xray-core --pattern "Xray-windows-64.zip" --dir core
+          gh release download "$XRAY_VERSION" --repo XTLS/Xray-core --pattern "Xray-windows-64.zip" --dir core
           cd core
+          echo "$XRAY_SHA256  Xray-windows-64.zip" | sha256sum -c -
           7z x Xray-windows-64.zip -y
           rm Xray-windows-64.zip
           ls
@@ -43,7 +54,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p sbwork
-          gh release download --repo SagerNet/sing-box --pattern "sing-box-*-windows-amd64.zip" --dir sbwork
+          gh release download "v$SINGBOX_VERSION" --repo SagerNet/sing-box --pattern "sing-box-$SINGBOX_VERSION-windows-amd64.zip" --dir sbwork
+          echo "$SINGBOX_SHA256  sbwork/sing-box-$SINGBOX_VERSION-windows-amd64.zip" | sha256sum -c -
           7z x sbwork/sing-box-*-windows-amd64.zip -y -osbwork
           cp "$(find sbwork -name sing-box.exe -not -path "*legacy*" | head -n 1)" core/sing-box.exe
           core/sing-box.exe version
@@ -74,7 +86,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p tunwork
-          gh release download --repo xjasonlyu/tun2socks --pattern "tun2socks-windows-amd64.zip" --dir tunwork
+          gh release download "$TUN2SOCKS_VERSION" --repo xjasonlyu/tun2socks --pattern "tun2socks-windows-amd64.zip" --dir tunwork
+          echo "$TUN2SOCKS_SHA256  tunwork/tun2socks-windows-amd64.zip" | sha256sum -c -
           7z x tunwork/tun2socks-windows-amd64.zip -y -otunwork
           cp tunwork/tun2socks-windows-amd64.exe core/tun2socks.exe
           curl -sSL -o tunwork/wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip

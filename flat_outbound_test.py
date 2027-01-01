@@ -48,7 +48,7 @@ assert "vnext" in VL["settings"], "the original is not modified"
 g = engine.to_flat(VM)["settings"]
 assert g == {"address": "m.example", "port": 2082, "id": "11111111-2222-3333-4444-555555555555", "security": "auto"}, g
 tr = {"protocol": "trojan", "settings": {"servers": [{"address": "t", "port": 1, "password": "p"}]}}
-assert engine.to_flat(tr) is tr, "other protocols are untouched"
+assert engine.to_flat(tr)["settings"] == {"address": tr["settings"]["servers"][0]["address"], **tr["settings"]["servers"][0]}, "trojan is flattened too"
 
 def run(flat_env, ob, notest=False):
     engine._FLAT_CACHE.clear()

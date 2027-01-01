@@ -17,7 +17,7 @@ U = "11111111-2222-3333-4444-555555555555"
 
 def check(link):
     ob = compat.prepare(parsers.parse_link(link)["outbound"])      # what ZGate really hands to Xray
-    cfg = engine.build_test_config([ob], [23456])
+    cfg = engine.adapt_config(xray, engine.build_test_config([ob], [23456]))
     f = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     json.dump(cfg, f)
     f.close()

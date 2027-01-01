@@ -66,7 +66,7 @@ for port, red in ((21011, 18801), (21012, 18802)):
     cfg = {"log": {"loglevel": "none"},
            "inbounds": [{"port": port, "listen": "0.0.0.0", "protocol": "vless",
                          "settings": {"clients": [{"id": uid}], "decryption": "none"}}],
-           "outbounds": [{"protocol": "freedom", "settings": {"redirect": "127.0.0.1:%d" % red}}]}
+           "outbounds": [{"protocol": "freedom", "settings": {"redirect": "127.0.0.1:%d" % red, "finalRules": [{"action": "allow"}]}}]}
     path = os.path.join(tmp, "s%d.json" % port)
     json.dump(cfg, open(path, "w"))
     procs[port] = subprocess.Popen([XRAY, "run", "-c", path], cwd=os.path.dirname(XRAY),

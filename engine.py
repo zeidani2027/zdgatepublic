@@ -275,21 +275,27 @@ _FLAT_PROBES = {
         {"id": "00000000-0000-0000-0000-000000000001", "encryption": "none"}]}]}},
     "vmess": {"protocol": "vmess", "settings": {"vnext": [{"address": "127.0.0.1", "port": 1, "users": [
         {"id": "00000000-0000-0000-0000-000000000001", "security": "auto"}]}]}},
+    "trojan": {"protocol": "trojan", "settings": {"servers": [{"address": "127.0.0.1", "port": 1, "password": "x"}]}},
+    "shadowsocks": {"protocol": "shadowsocks", "settings": {"servers": [
+        {"address": "127.0.0.1", "port": 1, "method": "aes-128-gcm", "password": "x"}]}},
+    "socks": {"protocol": "socks", "settings": {"servers": [{"address": "127.0.0.1", "port": 1}]}},
 }
 
 
 def to_flat(ob):
     """An outbound in the old vnext/users form -> the flat form.  Anything else is returned unchanged."""
     st = ob.get("settings") or {}
-    vn = st.get("vnext")
-    if ob.get("protocol") not in ("vless", "vmess") or not vn:
+    proto = ob.get("protocol")
+    key = "vnext" if proto in ("vless", "vmess") else "servers" if proto in ("trojan", "shadowsocks", "socks") else None
+    if not key or not st.get(key):
         return ob
-    node = vn[0]
-    user = dict((node.get("users") or [{}])[0])
-    flat = {k: v for k, v in st.items() if k != "vnext"}
-    flat["address"], flat["port"] = node.get("address"), node.get("port")
-    if ob["protocol"] == "vmess" and not user.get("alterId"):
-        user.pop("alterId", None)                                       # ignored by every core for years
+    node = dict(st[key][0])
+    users = node.pop("users", None)
+    user = dict((users or [{}])[0])
+    flat = {k: v for k, v in st.items() if k != key}
+    if proto == "vmess" and not user.get("alterId"):
+        user.pop("alterId", None)
+    flat.update(node)
     flat.update(user)
     out = dict(ob)
     out["settings"] = flat
@@ -332,7 +338,7 @@ def _probe_flat(xray, proto):
             os.remove(path)
         except OSError:
             pass
-    if r.returncode != 0 and "vnext" in out and ("removed" in out or "migrated" in out or "flat" in out):
+    if r.returncode != 0 and ("vnext" in out or "settings.servers" in out) and ("removed" in out or "migrated" in out or "flat" in out):
         return True
     if r.returncode == 0:
         return False
@@ -356,14 +362,14 @@ def core_wants_flat(xray):
 
 def adapt_outbound(xray, ob):
     want = core_wants_flat(xray)
-    if want.get(ob.get("protocol")) and (ob.get("settings") or {}).get("vnext"):
+    if want.get(ob.get("protocol")):
         return to_flat(ob)
     return ob
 
 
 def adapt_config(xray, cfg):
     obs = cfg.get("outbounds") or []
-    if not any((o.get("settings") or {}).get("vnext") for o in obs if isinstance(o, dict)):
+    if not any((o.get("settings") or {}).get("vnext") or (o.get("settings") or {}).get("servers") for o in obs if isinstance(o, dict)):
         return cfg
     new = dict(cfg)
     new["outbounds"] = [adapt_outbound(xray, o) if isinstance(o, dict) else o for o in obs]
